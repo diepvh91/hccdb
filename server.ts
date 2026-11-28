@@ -5,6 +5,8 @@ import { put, del } from "@vercel/blob";
 import { GoogleGenAI } from "@google/genai";
 import path from "path";
 import os from "os";
+import fs from "fs";
+import crypto from "crypto";
 import dotenv from "dotenv";
 import bcrypt from "bcryptjs";
 
@@ -129,6 +131,32 @@ let db = createClient({
   authToken: tursoUrl ? tursoAuthToken : undefined,
 });
 
+const ALLOWED_VOICES = new Set(["Kore", "Zephyr", "Aoede", "Puck", "Charon", "Fenrir"]);
+function normalizeVoiceName(voice: unknown): string {
+  if (typeof voice === "string" && ALLOWED_VOICES.has(voice)) {
+    return voice;
+  }
+  return "Kore";
+}
+
+const TTS_MODELS = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"] as const;
+const ttsMemoryCache = new Map<string, string>();
+const ttsModelCooldownUntil = new Map<string, number>();
+
+function isQuotaError(error: any): boolean {
+  const status = error?.status ?? error?.code;
+  const msg = String(error?.message || "");
+  return status === 429 || msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED") || msg.includes("quota");
+}
+
+function setMemoryTtsCache(key: string, value: string) {
+  if (ttsMemoryCache.size >= 60) {
+    const firstKey = ttsMemoryCache.keys().next().value;
+    if (firstKey) ttsMemoryCache.delete(firstKey);
+  }
+  ttsMemoryCache.set(key, value);
+}
+
 // Initialize database schema
 async function initDatabase() {
   await db.execute(`
@@ -142,10 +170,18 @@ async function initDatabase() {
       video_url TEXT,
       pdf_url TEXT,
       training_text TEXT,
+      voice_name TEXT DEFAULT 'Kore',
       is_deployed INTEGER DEFAULT 0,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )
   `);
+
+  // Safe migration for existing databases
+  try {
+    await db.execute("ALTER TABLE units ADD COLUMN voice_name TEXT DEFAULT 'Kore'");
+  } catch {
+    // Column already exists
+  }
 
   await db.execute(`
     CREATE TABLE IF NOT EXISTS admins (
@@ -172,6 +208,15 @@ async function initDatabase() {
       file_size INTEGER DEFAULT 0,
       unit_id INTEGER,
       content TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS tts_cache (
+      cache_key TEXT PRIMARY KEY,
+      voice_name TEXT NOT NULL,
+      audio_base64 TEXT NOT NULL,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )
   `);
@@ -224,9 +269,12 @@ async function startServer() {
   }
 
   const app = express();
+  const UPLOADS_DIR = path.join(process.cwd(), "uploads");
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
   app.use(express.json({ limit: "200mb" }));
   app.use(express.urlencoded({ limit: "200mb", extended: true }));
+  app.use("/uploads", express.static(UPLOADS_DIR));
 
   // Error handler for body-parser
   app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -274,15 +322,17 @@ async function startServer() {
   });
 
   app.post("/api/units", async (req, res) => {
-    const { subdomain, name, title, description, image_url, video_url, pdf_url, training_text } = req.body;
+    const { subdomain, name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed } = req.body;
+    const selectedVoice = normalizeVoiceName(voice_name);
     console.log("--- CREATE UNIT REQUEST ---");
     console.log(`Subdomain: ${subdomain}`);
     console.log(`Name: ${name}`);
+    console.log(`Voice: ${selectedVoice}`);
     console.log(`Training Text Length: ${(training_text || "").length}`);
 
     try {
       const result = await db.execute({
-        sql: `INSERT INTO units (subdomain, name, title, description, image_url, video_url, pdf_url, training_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        sql: `INSERT INTO units (subdomain, name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         args: [
           subdomain || "",
           name || "",
@@ -292,6 +342,8 @@ async function startServer() {
           video_url || "",
           pdf_url || "",
           training_text || "",
+          selectedVoice,
+          is_deployed ? 1 : 0,
         ],
       });
       console.log(`Unit created successfully with ID: ${result.lastInsertRowid}`);
@@ -306,16 +358,18 @@ async function startServer() {
   });
 
   app.put("/api/units/:id", async (req, res) => {
-    const { name, title, description, image_url, video_url, pdf_url, training_text, is_deployed } = req.body;
+    const { name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed } = req.body;
+    const selectedVoice = normalizeVoiceName(voice_name);
     console.log("--- UPDATE UNIT REQUEST ---");
     console.log(`ID: ${req.params.id}`);
     console.log(`Name: ${name}`);
+    console.log(`Voice: ${selectedVoice}`);
     console.log(`Training Text Length: ${training_text?.length || 0}`);
 
     try {
       await db.execute({
-        sql: `UPDATE units SET name = ?, title = ?, description = ?, image_url = ?, video_url = ?, pdf_url = ?, training_text = ?, is_deployed = ? WHERE id = ?`,
-        args: [name || "", title || "", description || "", image_url || "", video_url || "", pdf_url || "", training_text || "", is_deployed ? 1 : 0, req.params.id],
+        sql: `UPDATE units SET name = ?, title = ?, description = ?, image_url = ?, video_url = ?, pdf_url = ?, training_text = ?, voice_name = ?, is_deployed = ? WHERE id = ?`,
+        args: [name || "", title || "", description || "", image_url || "", video_url || "", pdf_url || "", training_text || "", selectedVoice, is_deployed ? 1 : 0, req.params.id],
       });
       res.json({ success: true });
     } catch (e) {
@@ -334,16 +388,16 @@ async function startServer() {
 
       if (unitResult.rows.length > 0) {
         const unit = unitResult.rows[0] as any;
-        // Delete blobs from Vercel Blob storage
         const deletePromises: Promise<void>[] = [];
-        if (unit.image_url?.includes("vercel-blob.com")) {
-          deletePromises.push(del(unit.image_url).then(() => {}).catch(() => {}));
-        }
-        if (unit.video_url?.includes("vercel-blob.com")) {
-          deletePromises.push(del(unit.video_url).then(() => {}).catch(() => {}));
-        }
-        if (unit.pdf_url?.includes("vercel-blob.com")) {
-          deletePromises.push(del(unit.pdf_url).then(() => {}).catch(() => {}));
+        for (const assetUrl of [unit.image_url, unit.video_url, unit.pdf_url]) {
+          if (typeof assetUrl !== "string" || !assetUrl) continue;
+          if (assetUrl.includes("vercel-blob.com") && process.env.BLOB_READ_WRITE_TOKEN) {
+            deletePromises.push(del(assetUrl).then(() => {}).catch(() => {}));
+          } else if (assetUrl.startsWith("/uploads/")) {
+            const safeName = path.basename(assetUrl);
+            const fullPath = path.join(UPLOADS_DIR, safeName);
+            deletePromises.push(fs.promises.unlink(fullPath).catch(() => {}));
+          }
         }
         await Promise.all(deletePromises);
       }
@@ -713,9 +767,37 @@ async function startServer() {
 
   app.post("/api/tts", async (req, res) => {
     try {
-      const { text } = req.body || {};
+      const { text, voiceName } = req.body || {};
       if (!text || typeof text !== "string" || !text.trim()) {
         return res.status(400).json({ error: "Thieu noi dung van ban" });
+      }
+
+      const normalizedText = text.trim();
+      const selectedVoice = normalizeVoiceName(voiceName);
+      const cacheKey = crypto
+        .createHash("sha256")
+        .update(`${selectedVoice}::${normalizedText}`)
+        .digest("hex");
+
+      // 1. Check in-memory cache first
+      const memHit = ttsMemoryCache.get(cacheKey);
+      if (memHit) {
+        return res.json({ audioContent: memHit, mimeType: "audio/wav", cached: true });
+      }
+
+      // 2. Check persistent SQLite/Turso TTS cache
+      try {
+        const cachedRow = await db.execute({
+          sql: "SELECT audio_base64 FROM tts_cache WHERE cache_key = ?",
+          args: [cacheKey],
+        });
+        if (cachedRow.rows.length > 0 && cachedRow.rows[0].audio_base64) {
+          const cachedAudio = String(cachedRow.rows[0].audio_base64);
+          setMemoryTtsCache(cacheKey, cachedAudio);
+          return res.json({ audioContent: cachedAudio, mimeType: "audio/wav", cached: true });
+        }
+      } catch {
+        // Ignore cache lookup failure and proceed to live synthesis
       }
 
       const apiKey = await getGeminiApiKey();
@@ -732,32 +814,99 @@ async function startServer() {
           },
         },
       });
-      const response = await ai.models.generateContent({
-        model: "gemini-3.8-flash-lite-tts",
-        contents: [
-          {
-            role: "user",
-            parts: [{ text }],
-          },
-        ],
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: "Kore" },
-            },
-          },
-        },
-      });
 
-      const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      const now = Date.now();
+      // Prioritize models not currently in quota cooldown
+      const orderedModels = [
+        ...TTS_MODELS.filter((m) => (ttsModelCooldownUntil.get(m) || 0) <= now),
+        ...TTS_MODELS.filter((m) => (ttsModelCooldownUntil.get(m) || 0) > now),
+      ];
+
+      let base64Audio: string | undefined;
+      let lastError: any = null;
+      let hitQuotaOnAll = true;
+
+      for (const model of orderedModels) {
+        try {
+          const response = await ai.models.generateContent({
+            model,
+            contents: [
+              {
+                role: "user",
+                parts: [{ text: normalizedText }],
+              },
+            ],
+            config: {
+              responseModalities: ["AUDIO"],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: selectedVoice },
+                },
+              },
+            },
+          });
+
+          base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+          if (base64Audio) {
+            ttsModelCooldownUntil.delete(model);
+            hitQuotaOnAll = false;
+            break;
+          }
+          hitQuotaOnAll = false;
+        } catch (err: any) {
+          lastError = err;
+          if (isQuotaError(err)) {
+            ttsModelCooldownUntil.set(model, Date.now() + 5 * 60 * 1000);
+            console.warn(`TTS model ${model} quota exceeded (429), trying fallback if available.`);
+            continue;
+          }
+          hitQuotaOnAll = false;
+          throw err;
+        }
+      }
+
       if (!base64Audio) {
+        if (lastError && hitQuotaOnAll) {
+          return res.status(429).json({
+            code: "QUOTA_EXCEEDED",
+            error:
+              "Đã hết hạn mức tạo giọng nói Gemini miễn phí trong ngày (Free Tier). Vui lòng chọn API key có bật thanh toán trong Settings > Secrets để tăng hạn mức, hoặc thử lại sau.",
+          });
+        }
         return res.status(500).json({ error: "Khong co du lieu am thanh tra ve" });
+      }
+
+      // Save synthesized audio to memory and DB cache
+      setMemoryTtsCache(cacheKey, base64Audio);
+      if (normalizedText.length <= 2000) {
+        try {
+          await db.execute({
+            sql: `INSERT OR REPLACE INTO tts_cache (cache_key, voice_name, audio_base64, created_at)
+                  VALUES (?, ?, ?, CURRENT_TIMESTAMP)`,
+            args: [cacheKey, selectedVoice, base64Audio],
+          });
+          await db.execute(`
+            DELETE FROM tts_cache
+            WHERE cache_key NOT IN (
+              SELECT cache_key FROM tts_cache ORDER BY created_at DESC LIMIT 80
+            )
+          `);
+        } catch {
+          // Non-fatal if cache write fails
+        }
       }
 
       res.json({ audioContent: base64Audio, mimeType: "audio/wav" });
     } catch (error: any) {
-      console.error("Speech Generation Error:", error);
+      if (isQuotaError(error)) {
+        console.warn("TTS quota exceeded (429)");
+        return res.status(429).json({
+          code: "QUOTA_EXCEEDED",
+          error:
+            "Đã hết hạn mức tạo giọng nói Gemini miễn phí trong ngày (Free Tier). Vui lòng chọn API key có bật thanh toán trong Settings > Secrets để tăng hạn mức, hoặc thử lại sau.",
+        });
+      }
+      console.error("Speech Generation Error:", error?.message || error);
       const status = typeof error?.status === "number" && error.status >= 400 && error.status < 600 ? error.status : 500;
       res.status(status).json({ error: error?.message || "Loi khi tao giong noi" });
     }
@@ -812,9 +961,9 @@ async function startServer() {
 
   app.post("/api/upload", async (req, res) => {
     try {
-      const { fileData, fileName, contentType, field } = req.body;
+      const { fileData, fileName, contentType, field } = req.body || {};
 
-      if (!fileData || !fileName || !contentType) {
+      if (!fileData || !fileName) {
         return res.status(400).json({ error: "Thieu thong tin tep" });
       }
 
@@ -824,18 +973,42 @@ async function startServer() {
         return res.status(400).json({ error: "Tep qua lon. Vui long chon tep nho hon 30MB." });
       }
 
-      // Convert base64 to Buffer for Vercel Blob
+      const resolvedContentType = contentType || "application/octet-stream";
       const buffer = Buffer.from(fileData, "base64");
 
-      const blob = await put(fileName, buffer, {
-        contentType,
-        access: "public",
-      });
+      // Sanitize file name for safe storage
+      const ext = path.extname(String(fileName)).replace(/[^a-zA-Z0-9.]/g, "").slice(0, 12);
+      const base = path
+        .basename(String(fileName), path.extname(String(fileName)))
+        .replace(/[^a-zA-Z0-9_-]/g, "_")
+        .slice(0, 60);
+      const uniqueName = `${base || "file"}_${crypto.randomBytes(4).toString("hex")}${ext}`;
 
-      console.log(`Uploaded ${field}: ${blob.url}`);
-      res.json({ url: blob.url });
-    } catch (error) {
-      console.error("Upload error:", error);
+      // Try Vercel Blob only when token is configured; fall back to local storage on access error
+      const blobToken = process.env.BLOB_READ_WRITE_TOKEN?.trim();
+      if (blobToken) {
+        try {
+          const blob = await put(uniqueName, buffer, {
+            contentType: resolvedContentType,
+            access: "public",
+            token: blobToken,
+          });
+          console.log(`Uploaded ${field} to Vercel Blob: ${blob.url}`);
+          return res.json({ url: blob.url });
+        } catch (blobError: any) {
+          console.warn(
+            `Vercel Blob upload unavailable (${blobError?.message || "access denied"}), falling back to local /uploads storage.`
+          );
+        }
+      }
+
+      const targetPath = path.join(UPLOADS_DIR, uniqueName);
+      await fs.promises.writeFile(targetPath, buffer);
+      const localUrl = `/uploads/${encodeURIComponent(uniqueName)}`;
+      console.log(`Uploaded ${field} locally: ${localUrl}`);
+      res.json({ url: localUrl });
+    } catch (error: any) {
+      console.error("Upload error:", error?.message || error);
       res.status(500).json({ error: "Loi khi tai tep len" });
     }
   });

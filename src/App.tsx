@@ -30,7 +30,7 @@ import {
   X
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { getChatResponse, getChatResponseStream, generateSpeech, clearApiKeyCache } from './services/gemini';
+import { getChatResponse, getChatResponseStream, generateSpeech, generateSpeechDetailed, clearApiKeyCache } from './services/gemini';
 
 // --- Types ---
 interface Unit {
@@ -43,9 +43,22 @@ interface Unit {
   video_url: string;
   pdf_url: string;
   training_text: string;
+  voice_name?: string;
   is_deployed: number;
   created_at: string;
 }
+
+const GEMINI_VOICES = [
+  { id: 'Kore', label: 'Kore', gender: 'Nữ', description: 'Rõ ràng, dứt khoát, chuyên nghiệp' },
+  { id: 'Zephyr', label: 'Zephyr', gender: 'Nữ', description: 'Tươi sáng, trong trẻo, thân thiện' },
+  { id: 'Aoede', label: 'Aoede', gender: 'Nữ', description: 'Tự nhiên, nhẹ nhàng, dễ nghe' },
+  { id: 'Puck', label: 'Puck', gender: 'Nam', description: 'Hoạt bát, tự nhiên, thân thiện' },
+  { id: 'Charon', label: 'Charon', gender: 'Nam', description: 'Trầm ấm, điềm tĩnh, chuẩn mực' },
+  { id: 'Fenrir', label: 'Fenrir', gender: 'Nam', description: 'Mạnh mẽ, rõ ràng, giàu năng lượng' },
+] as const;
+
+const getVoiceMeta = (voiceId?: string) =>
+  GEMINI_VOICES.find(v => v.id === voiceId) || GEMINI_VOICES[0];
 
 interface UploadedDocument {
   id: number;
@@ -176,6 +189,7 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
   const [search, setSearch] = useState('');
 
   const [isUploading, setIsUploading] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [previews, setPreviews] = useState<{ [key: string]: string }>({});
 
@@ -204,14 +218,66 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
   const [confirmDeleteDocId, setConfirmDeleteDocId] = useState<number | null>(null);
   const [isExtractingUnitDoc, setIsExtractingUnitDoc] = useState(false);
   const [unitDocMsg, setUnitDocMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [previewingVoice, setPreviewingVoice] = useState<string | null>(null);
+  const [voicePreviewError, setVoicePreviewError] = useState<string | null>(null);
+  const voicePreviewAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const stopVoicePreview = () => {
+    if (voicePreviewAudioRef.current) {
+      voicePreviewAudioRef.current.pause();
+      voicePreviewAudioRef.current = null;
+    }
+    setPreviewingVoice(null);
+  };
+
+  const handlePreviewVoice = async (voiceId: string) => {
+    if (previewingVoice === voiceId) {
+      stopVoicePreview();
+      return;
+    }
+    stopVoicePreview();
+    setVoicePreviewError(null);
+    setPreviewingVoice(voiceId);
+    try {
+      const result = await generateSpeechDetailed(
+        'Xin chào, tôi là trợ lý ảo AI hỗ trợ giải đáp thủ tục hành chính.',
+        voiceId
+      );
+      if (!result.audioData) {
+        setPreviewingVoice(null);
+        setVoicePreviewError(result.error || 'Không thể phát giọng nghe thử lúc này.');
+        return;
+      }
+      const audioSrc = result.audioData.startsWith('data:') ? result.audioData : `data:audio/wav;base64,${result.audioData}`;
+      const audio = new Audio(audioSrc);
+      voicePreviewAudioRef.current = audio;
+      audio.onended = () => {
+        if (voicePreviewAudioRef.current === audio) {
+          voicePreviewAudioRef.current = null;
+          setPreviewingVoice(null);
+        }
+      };
+      audio.onerror = () => {
+        if (voicePreviewAudioRef.current === audio) {
+          voicePreviewAudioRef.current = null;
+          setPreviewingVoice(null);
+        }
+      };
+      await audio.play();
+    } catch {
+      setPreviewingVoice(null);
+      setVoicePreviewError('Không thể phát âm thanh nghe thử trên trình duyệt.');
+    }
+  };
 
   useEffect(() => {
     fetchUnits();
     fetchAdmins();
     fetchApiKey();
     fetchDocuments();
-    // Cleanup object URLs on unmount
+    // Cleanup object URLs and preview audio on unmount
     return () => {
+      stopVoicePreview();
       Object.values(previews).forEach((url: any) => {
         if (url) URL.revokeObjectURL(url);
       });
@@ -549,9 +615,11 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
+    setUploadError(null);
+
     // Limit to 30MB for better stability
     if (file.size > 30 * 1024 * 1024) {
-      alert("Tệp quá lớn. Để đảm bảo lưu trữ thành công, vui lòng chọn tệp dưới 30MB.");
+      setUploadError("Tệp quá lớn. Để đảm bảo lưu trữ thành công, vui lòng chọn tệp dưới 30MB.");
       return;
     }
 
@@ -564,12 +632,11 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
       return { ...prev, [field]: objectUrl };
     });
 
-    // Read file as base64 and upload to Vercel Blob
     const reader = new FileReader();
     reader.onloadend = async () => {
       try {
-        const base64Data = (reader.result as string).split(",")[1]; // Remove "data:...;base64," prefix
-        const contentType = file.type;
+        const base64Data = (reader.result as string).split(",")[1];
+        const contentType = file.type || "application/octet-stream";
 
         const res = await fetch("/api/upload", {
           method: "POST",
@@ -583,24 +650,25 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
         });
 
         if (!res.ok) {
-          const err = await res.json();
-          alert(err.error || "Lỗi khi tải tệp lên");
+          const err = await res.json().catch(() => ({}));
+          setUploadError(err.error || "Lỗi khi tải tệp lên");
           setIsUploading(null);
           return;
         }
 
         const { url } = await res.json();
         setEditingUnit(prev => ({ ...prev, [field]: url }));
+        setUploadError(null);
         console.log(`Uploaded ${field}:`, url);
       } catch (err) {
         console.error("Upload error:", err);
-        alert("Lỗi khi tải tệp lên. Vui lòng thử lại.");
+        setUploadError("Lỗi khi tải tệp lên. Vui lòng thử lại.");
       } finally {
         setIsUploading(null);
       }
     };
     reader.onerror = () => {
-      alert("Lỗi khi đọc tệp");
+      setUploadError("Lỗi khi đọc tệp");
       setIsUploading(null);
     };
     reader.readAsDataURL(file);
@@ -934,7 +1002,7 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
                 />
               </div>
               <button 
-                onClick={() => { setEditingUnit({}); setIsModalOpen(true); }}
+                onClick={() => { stopVoicePreview(); setVoicePreviewError(null); setUploadError(null); setUnitDocMsg(null); setEditingUnit({ voice_name: 'Kore' }); setIsModalOpen(true); }}
                 className="px-4 py-2 bg-blue-600 text-white hover:bg-blue-700 rounded-lg flex items-center gap-2 transition-colors font-medium"
               >
                 <Plus size={18} /> Thêm đơn vị mới
@@ -949,6 +1017,7 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
                   <th className="px-6 py-4 font-semibold">Subdomain</th>
                   <th className="px-6 py-4 font-semibold">Tên đơn vị</th>
                   <th className="px-6 py-4 font-semibold">Tiêu đề</th>
+                  <th className="px-6 py-4 font-semibold">Giọng nói</th>
                   <th className="px-6 py-4 font-semibold text-center">Ảnh</th>
                   <th className="px-6 py-4 font-semibold text-center">Video</th>
                   <th className="px-6 py-4 font-semibold">Ngày triển khai</th>
@@ -956,11 +1025,23 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredUnits.map(unit => (
+                {filteredUnits.map(unit => {
+                  const voice = getVoiceMeta(unit.voice_name);
+                  return (
                   <tr key={unit.id} className="hover:bg-slate-50 transition-colors group">
                     <td className="px-6 py-4 text-blue-600 font-medium">{unit.subdomain}</td>
                     <td className="px-6 py-4 text-slate-700">{unit.name}</td>
                     <td className="px-6 py-4 text-slate-500 text-sm">{unit.title}</td>
+                    <td className="px-6 py-4 text-sm">
+                      <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium ${
+                        voice.gender === 'Nam'
+                          ? 'bg-sky-50 text-sky-700 border border-sky-100'
+                          : 'bg-rose-50 text-rose-700 border border-rose-100'
+                      }`}>
+                        <Volume2 size={13} />
+                        {voice.label} ({voice.gender})
+                      </span>
+                    </td>
                     <td className="px-6 py-4 text-center">
                       {(unit.image_url && unit.image_url.length > 0) ? <CheckCircle2 className="inline text-green-500" size={18} /> : '-'}
                     </td>
@@ -973,7 +1054,7 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
                     <td className="px-6 py-4">
                       <div className="flex gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
                         <button 
-                          onClick={() => { setEditingUnit(unit); setIsModalOpen(true); }}
+                          onClick={() => { stopVoicePreview(); setVoicePreviewError(null); setUploadError(null); setUnitDocMsg(null); setEditingUnit({ ...unit, voice_name: unit.voice_name || 'Kore' }); setIsModalOpen(true); }}
                           className="p-2 text-slate-600 hover:bg-slate-200 rounded-lg transition-colors"
                         >
                           <Edit2 size={16} />
@@ -987,7 +1068,8 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1002,7 +1084,7 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={() => setIsModalOpen(false)}
+              onClick={() => { stopVoicePreview(); setIsModalOpen(false); }}
               className="absolute inset-0 bg-slate-900/40 backdrop-blur-sm"
             />
             <motion.div 
@@ -1013,7 +1095,7 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
             >
               <div className="p-6 border-b border-slate-100 flex justify-between items-center">
                 <h3 className="text-lg font-bold text-slate-800">{editingUnit?.id ? 'Chỉnh sửa đơn vị' : 'Thêm đơn vị mới'}</h3>
-                <button onClick={() => setIsModalOpen(false)} className="text-slate-400 hover:text-slate-600">
+                <button onClick={() => { stopVoicePreview(); setIsModalOpen(false); }} className="text-slate-400 hover:text-slate-600">
                   <Square size={20} className="rotate-45" />
                 </button>
               </div>
@@ -1075,6 +1157,92 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
                     placeholder="Mô tả ngắn gọn về đơn vị..."
                   />
                 </div>
+
+                <div className="space-y-3">
+                  <label className="text-sm font-semibold text-slate-700 flex items-center gap-1.5">
+                    <Volume2 size={16} className="text-blue-600" /> Giọng nói trợ lý AI (Gemini)
+                  </label>
+                  {(['Nữ', 'Nam'] as const).map(genderGroup => (
+                    <div key={genderGroup} className="space-y-2">
+                      <div className="flex items-center gap-2">
+                        <span className={`px-2 py-0.5 rounded text-[11px] font-bold ${
+                          genderGroup === 'Nam'
+                            ? 'bg-sky-100 text-sky-700'
+                            : 'bg-rose-100 text-rose-700'
+                        }`}>
+                          Giọng {genderGroup}
+                        </span>
+                        <div className="h-px flex-1 bg-slate-100" />
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        {GEMINI_VOICES.filter(v => v.gender === genderGroup).map(voice => {
+                          const isSelected = (editingUnit?.voice_name || 'Kore') === voice.id;
+                          const isPlayingThis = previewingVoice === voice.id;
+                          return (
+                            <div
+                              key={voice.id}
+                              onClick={() => setEditingUnit(prev => ({ ...prev, voice_name: voice.id }))}
+                              className={`p-3 rounded-xl border-2 cursor-pointer transition-all flex flex-col justify-between gap-2.5 ${
+                                isSelected
+                                  ? 'border-blue-600 bg-blue-50/50 shadow-sm'
+                                  : 'border-slate-200 hover:border-slate-300 bg-white'
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div>
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-bold text-sm text-slate-800">{voice.label}</span>
+                                    <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                      voice.gender === 'Nam'
+                                        ? 'bg-sky-100 text-sky-700'
+                                        : 'bg-rose-100 text-rose-700'
+                                    }`}>
+                                      {voice.gender}
+                                    </span>
+                                  </div>
+                                  <p className="text-xs text-slate-500 mt-1 leading-snug">{voice.description}</p>
+                                </div>
+                                <input
+                                  type="radio"
+                                  name="unit_voice_name"
+                                  checked={isSelected}
+                                  onChange={() => setEditingUnit(prev => ({ ...prev, voice_name: voice.id }))}
+                                  className="mt-0.5 accent-blue-600"
+                                />
+                              </div>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handlePreviewVoice(voice.id);
+                                }}
+                                className={`w-full py-1.5 px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                                  isPlayingThis
+                                    ? 'bg-red-100 text-red-600 hover:bg-red-200'
+                                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                                }`}
+                              >
+                                {isPlayingThis ? <VolumeX size={13} /> : <Volume2 size={13} />}
+                                {isPlayingThis ? 'Dừng nghe thử' : 'Nghe thử'}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                  {voicePreviewError && (
+                    <div className="px-3.5 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs leading-relaxed">
+                      {voicePreviewError} Bạn vẫn có thể chọn và lưu giọng nói này cho đơn vị.
+                    </div>
+                  )}
+                </div>
+
+                {uploadError && (
+                  <div className="px-3.5 py-2.5 rounded-xl bg-red-50 border border-red-200 text-red-600 text-xs font-medium">
+                    {uploadError}
+                  </div>
+                )}
 
                 <div className="space-y-2">
                   <label className="text-sm font-semibold text-slate-700">Ảnh đại diện</label>
@@ -1381,16 +1549,21 @@ const ChatInterface = ({ unit, isSpeaking, setIsSpeaking, onAdminClick, greetFnR
     try {
       setMessages(prev => [...prev, { role: 'ai', text: greeting }]);
       setIsSpeaking(true);
-      const audioData = await generateSpeech(greeting);
+      const audioData = await generateSpeech(greeting, unit.voice_name || 'Kore');
       if (audioData) {
         const audioSrc = audioData.startsWith('data:') ? audioData : `data:audio/wav;base64,${audioData}`;
         const audio = new Audio(audioSrc);
         audio.playbackRate = 1.0;
         await audio.play();
-        await new Promise(resolve => { audio.onended = resolve; });
+        await new Promise(resolve => { audio.onended = resolve; audio.onerror = resolve; });
+      } else {
+        await fallbackToSystemTTS(greeting);
       }
     } catch (e) {
-      console.error("Greeting TTS error:", e);
+      console.warn("Greeting TTS fallback:", e);
+      try {
+        await fallbackToSystemTTS(greeting);
+      } catch {}
     } finally {
       setIsSpeaking(false);
     }
@@ -1697,7 +1870,7 @@ const ChatInterface = ({ unit, isSpeaking, setIsSpeaking, onAdminClick, greetFnR
 
     // Dùng Google Cloud TTS (gọi trực tiếp từ browser, giọng nữ Việt Nam)
     try {
-      const base64Audio = await generateSpeech(cleanText);
+      const base64Audio = await generateSpeech(cleanText, unit.voice_name || 'Kore');
 
       if (!base64Audio) {
         console.warn("Gemini TTS returned no audio, falling back to system TTS");
@@ -2228,7 +2401,7 @@ export default function App() {
   }, []);
 
   if (adminView === 'dashboard') {
-    return <AdminDashboard onBack={() => setAdminView('closed')} />;
+    return <AdminDashboard onBack={() => { setAdminView('closed'); fetchUnits(); }} />;
   }
 
   if (adminView === 'login') {

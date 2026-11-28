@@ -2,32 +2,84 @@ export function clearApiKeyCache() {
   // No-op: API keys are managed strictly on the server.
 }
 
-export async function generateSpeech(text: string): Promise<string | null> {
+export interface SpeechResult {
+  audioData: string | null;
+  error?: string;
+  quotaExceeded?: boolean;
+}
+
+const clientTtsCache = new Map<string, string>();
+
+export async function generateSpeechDetailed(
+  text: string,
+  voiceName: string = "Kore"
+): Promise<SpeechResult> {
+  const normalized = text.trim();
+  if (!normalized) return { audioData: null };
+
+  const cacheKey = `${voiceName}::${normalized}`;
+  const cached = clientTtsCache.get(cacheKey);
+  if (cached) {
+    return { audioData: cached };
+  }
+
   try {
     const response = await fetch("/api/tts", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({ text: normalized, voiceName }),
     });
 
     if (!response.ok) {
       const err = await response.json().catch(() => ({}));
-      console.error("TTS error:", err);
-      return null;
+      const isQuota =
+        response.status === 429 ||
+        err?.code === "QUOTA_EXCEEDED" ||
+        String(err?.error || "").includes("429") ||
+        String(err?.error || "").includes("RESOURCE_EXHAUSTED");
+
+      if (isQuota) {
+        console.warn("Gemini TTS quota exceeded (429).");
+        return {
+          audioData: null,
+          quotaExceeded: true,
+          error:
+            err?.error ||
+            "Đã hết hạn mức tạo giọng nói Gemini miễn phí trong ngày (Free Tier). Vui lòng chọn API key có bật thanh toán trong Settings > Secrets hoặc thử lại sau.",
+        };
+      }
+
+      console.warn("TTS request failed:", err?.error || response.status);
+      return {
+        audioData: null,
+        error: err?.error || "Không thể tạo giọng nói lúc này.",
+      };
     }
 
     const data = await response.json();
     if (!data.audioContent) {
-      console.error("TTS: no audio content");
-      return null;
+      return { audioData: null, error: "Không có dữ liệu âm thanh trả về." };
     }
 
     const mimeType = data.mimeType || "audio/wav";
-    return `data:${mimeType};base64,${data.audioContent}`;
+    const dataUrl = `data:${mimeType};base64,${data.audioContent}`;
+
+    if (clientTtsCache.size >= 30) {
+      const firstKey = clientTtsCache.keys().next().value;
+      if (firstKey) clientTtsCache.delete(firstKey);
+    }
+    clientTtsCache.set(cacheKey, dataUrl);
+
+    return { audioData: dataUrl };
   } catch (error) {
-    console.error("Speech Generation Error:", error);
-    return null;
+    console.warn("Speech Generation network error:", error);
+    return { audioData: null, error: "Không thể kết nối tới máy chủ tạo giọng nói." };
   }
+}
+
+export async function generateSpeech(text: string, voiceName: string = "Kore"): Promise<string | null> {
+  const result = await generateSpeechDetailed(text, voiceName);
+  return result.audioData;
 }
 
 export async function* getChatResponseStream(
