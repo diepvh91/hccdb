@@ -2,13 +2,14 @@ import express from "express";
 import { createServer as createViteServer } from "vite";
 import { createClient } from "@libsql/client";
 import { put, del } from "@vercel/blob";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import path from "path";
 import os from "os";
 import fs from "fs";
 import crypto from "crypto";
 import dotenv from "dotenv";
 import bcrypt from "bcryptjs";
+import { kbIndex, selectRelevantUploadedDocs } from "./kbSearch.ts";
 
 // Load environment variables
 dotenv.config({ path: ".env.local" });
@@ -155,6 +156,27 @@ function setMemoryTtsCache(key: string, value: string) {
     if (firstKey) ttsMemoryCache.delete(firstKey);
   }
   ttsMemoryCache.set(key, value);
+}
+
+function pcmToWavBase64(pcmChunks: Buffer[], sampleRate = 24000, numChannels = 1, bitsPerSample = 16): string {
+  const pcmData = Buffer.concat(pcmChunks);
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + pcmData.length, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(pcmData.length, 40);
+  return Buffer.concat([header, pcmData]).toString("base64");
 }
 
 // Initialize database schema
@@ -702,26 +724,34 @@ async function startServer() {
             : await db.execute("SELECT filename, content FROM documents WHERE unit_id IS NULL ORDER BY created_at DESC");
 
         if (docsResult.rows.length > 0) {
-          uploadedDocsText = docsResult.rows
-            .map((row: any) => `### Tài liệu: ${row.filename}\n${row.content}`)
-            .join("\n\n---\n\n");
+          const docItems = docsResult.rows.map((row: any) => ({
+            filename: String(row.filename || ""),
+            content: String(row.content || ""),
+          }));
+          uploadedDocsText = selectRelevantUploadedDocs(message, docItems, 24000);
         }
       } catch (docErr) {
         console.error("Error loading uploaded documents for chat:", docErr);
       }
+
+      // Fast server-side retrieval across the full 7.8MB knowledge_base.md (~3-5ms)
+      const relevantKb = kbIndex.search(message, 7, 14000) || String(knowledgeBase || "").slice(0, 14000);
 
       const ai = createGeminiClient(apiKey);
       const systemInstruction = buildChatSystemInstruction(
         String(unitName || "Đơn vị"),
         String(trainingContext || ""),
         uploadedDocsText,
-        String(knowledgeBase || "")
+        relevantKb
       );
 
       const responseStream = await ai.models.generateContentStream({
-        model: "gemini-4-hydrogen",
+        model: "gemini-3.1-flash-lite",
         contents: { parts: [{ text: message }] },
-        config: { systemInstruction },
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        },
       });
 
       res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
@@ -912,6 +942,200 @@ async function startServer() {
     }
   });
 
+  app.post("/api/tts/stream", async (req, res) => {
+    try {
+      const { text, voiceName } = req.body || {};
+      if (!text || typeof text !== "string" || !text.trim()) {
+        return res.status(400).json({ error: "Thieu noi dung van ban" });
+      }
+
+      const normalizedText = text.trim();
+      const selectedVoice = normalizeVoiceName(voiceName);
+      const cacheKey = crypto
+        .createHash("sha256")
+        .update(`${selectedVoice}::${normalizedText}`)
+        .digest("hex");
+
+      const sendCachedWav = (wavBase64: string) => {
+        res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("Connection", "keep-alive");
+        res.setHeader("X-Accel-Buffering", "no");
+        res.flushHeaders?.();
+        res.write(`data: ${JSON.stringify({ wav: wavBase64, mimeType: "audio/wav", cached: true })}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+      };
+
+      // 1. In-memory cache hit
+      const memHit = ttsMemoryCache.get(cacheKey);
+      if (memHit) {
+        return sendCachedWav(memHit);
+      }
+
+      // 2. DB cache hit
+      try {
+        const cachedRow = await db.execute({
+          sql: "SELECT audio_base64 FROM tts_cache WHERE cache_key = ?",
+          args: [cacheKey],
+        });
+        if (cachedRow.rows.length > 0 && cachedRow.rows[0].audio_base64) {
+          const cachedAudio = String(cachedRow.rows[0].audio_base64);
+          setMemoryTtsCache(cacheKey, cachedAudio);
+          return sendCachedWav(cachedAudio);
+        }
+      } catch {
+        // Proceed to live stream
+      }
+
+      const apiKey = await getGeminiApiKey();
+      if (!apiKey) {
+        return res.status(500).json({ error: "API key chua duoc cau hinh tren may chu" });
+      }
+
+      const ai = new GoogleGenAI({
+        apiKey,
+        apiVersion: "v1beta",
+        httpOptions: {
+          headers: {
+            "User-Agent": "aistudio-build",
+          },
+        },
+      });
+
+      const now = Date.now();
+      const orderedModels = [
+        ...TTS_MODELS.filter((m) => (ttsModelCooldownUntil.get(m) || 0) <= now),
+        ...TTS_MODELS.filter((m) => (ttsModelCooldownUntil.get(m) || 0) > now),
+      ];
+
+      let closed = false;
+      req.on("close", () => {
+        closed = true;
+      });
+
+      let headersStarted = false;
+      let streamedAnyChunk = false;
+      let hitQuotaOnAll = true;
+      let lastError: any = null;
+      const pcmBuffers: Buffer[] = [];
+
+      for (const model of orderedModels) {
+        try {
+          const responseStream = await ai.models.generateContentStream({
+            model,
+            contents: [
+              {
+                role: "user",
+                parts: [{ text: normalizedText }],
+              },
+            ],
+            config: {
+              responseModalities: ["AUDIO"],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: selectedVoice },
+                },
+              },
+            },
+          });
+
+          for await (const chunk of responseStream) {
+            if (closed) break;
+            const data = chunk.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+            if (data) {
+              if (!headersStarted) {
+                res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+                res.setHeader("Cache-Control", "no-cache, no-transform");
+                res.setHeader("Connection", "keep-alive");
+                res.setHeader("X-Accel-Buffering", "no");
+                res.flushHeaders?.();
+                headersStarted = true;
+              }
+              streamedAnyChunk = true;
+              pcmBuffers.push(Buffer.from(data, "base64"));
+              res.write(`data: ${JSON.stringify({ pcm: data, sampleRate: 24000 })}\n\n`);
+            }
+          }
+
+          if (streamedAnyChunk) {
+            ttsModelCooldownUntil.delete(model);
+            hitQuotaOnAll = false;
+            break;
+          }
+          hitQuotaOnAll = false;
+        } catch (err: any) {
+          lastError = err;
+          if (!headersStarted && isQuotaError(err)) {
+            ttsModelCooldownUntil.set(model, Date.now() + 5 * 60 * 1000);
+            console.warn(`Streaming TTS model ${model} quota exceeded (429), trying fallback.`);
+            continue;
+          }
+          hitQuotaOnAll = false;
+          throw err;
+        }
+      }
+
+      if (!streamedAnyChunk) {
+        if (!headersStarted) {
+          if (lastError && hitQuotaOnAll) {
+            return res.status(429).json({
+              code: "QUOTA_EXCEEDED",
+              error:
+                "Đã hết hạn mức tạo giọng nói Gemini miễn phí trong ngày (Free Tier). Vui lòng chọn API key có bật thanh toán trong Settings > Secrets để tăng hạn mức, hoặc thử lại sau.",
+            });
+          }
+          return res.status(500).json({ error: "Khong co du lieu am thanh tra ve" });
+        }
+      }
+
+      if (headersStarted && !closed) {
+        res.write("data: [DONE]\n\n");
+        res.end();
+      }
+
+      // Persist assembled WAV to cache so future replays are instant
+      if (pcmBuffers.length > 0 && !closed) {
+        const wavBase64 = pcmToWavBase64(pcmBuffers, 24000, 1, 16);
+        setMemoryTtsCache(cacheKey, wavBase64);
+        if (normalizedText.length <= 2000) {
+          try {
+            await db.execute({
+              sql: `INSERT OR REPLACE INTO tts_cache (cache_key, voice_name, audio_base64, created_at)
+                    VALUES (?, ?, ?, CURRENT_TIMESTAMP)`,
+              args: [cacheKey, selectedVoice, wavBase64],
+            });
+            await db.execute(`
+              DELETE FROM tts_cache
+              WHERE cache_key NOT IN (
+                SELECT cache_key FROM tts_cache ORDER BY created_at DESC LIMIT 80
+              )
+            `);
+          } catch {}
+        }
+      }
+    } catch (error: any) {
+      if (isQuotaError(error)) {
+        console.warn("Streaming TTS quota exceeded (429)");
+        if (!res.headersSent) {
+          return res.status(429).json({
+            code: "QUOTA_EXCEEDED",
+            error:
+              "Đã hết hạn mức tạo giọng nói Gemini miễn phí trong ngày (Free Tier). Vui lòng chọn API key có bật thanh toán trong Settings > Secrets để tăng hạn mức, hoặc thử lại sau.",
+          });
+        }
+      } else {
+        console.error("Streaming TTS error:", error?.message || error);
+      }
+      if (!res.headersSent) {
+        res.status(500).json({ error: error?.message || "Loi khi tao giong noi" });
+      } else {
+        res.write(`data: ${JSON.stringify({ error: error?.message || "Loi khi tao giong noi" })}\n\n`);
+        res.end();
+      }
+    }
+  });
+
   app.post("/api/speech-to-text", async (req, res) => {
     try {
       const { audioData, mimeType } = req.body;
@@ -1040,6 +1264,14 @@ async function startServer() {
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server chay thanh cong: http://localhost:${PORT}`);
+    // Warm up knowledge base search index asynchronously after server starts
+    setImmediate(() => {
+      try {
+        kbIndex.search("thu tuc", 1, 500);
+      } catch (err) {
+        console.warn("KB warmup warning:", err);
+      }
+    });
   });
 }
 

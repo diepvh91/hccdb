@@ -30,7 +30,7 @@ import {
   X
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { getChatResponse, getChatResponseStream, generateSpeech, generateSpeechDetailed, clearApiKeyCache } from './services/gemini';
+import { getChatResponse, getChatResponseStream, generateSpeech, generateSpeechDetailed, streamSpeechAudio, clearApiKeyCache } from './services/gemini';
 
 // --- Types ---
 interface Unit {
@@ -1534,15 +1534,9 @@ const ChatInterface = ({ unit, isSpeaking, setIsSpeaking, onAdminClick, greetFnR
   const audioContextRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const knowledgeBaseRef = useRef<string>('');
-
-  // Fetch knowledge base once on mount
-  useEffect(() => {
-    fetch('/data/knowledge_base.md')
-      .then(res => res.ok ? res.text() : '')
-      .then(text => { knowledgeBaseRef.current = text; console.log(`Knowledge base loaded: ${text.length} chars`); })
-      .catch(() => console.warn('Knowledge base not found'));
-  }, []);
+  const ttsAbortRef = useRef<AbortController | null>(null);
+  const pcmAudioCtxRef = useRef<AudioContext | null>(null);
+  const pcmSourcesRef = useRef<AudioBufferSourceNode[]>([]);
 
   const playGreeting = async () => {
     const greeting = "Xin chào, bạn cần hỏi về thủ tục hành chính nào? Để bắt đầu, hãy bấm nút Nói màu xanh trên màn hình.";
@@ -1706,7 +1700,7 @@ const ChatInterface = ({ unit, isSpeaking, setIsSpeaking, onAdminClick, greetFnR
     recognition.onresult = (event: any) => {
       const transcript = event.results[0][0].transcript;
       setInput(transcript);
-      setTimeout(() => handleSend(transcript), 500);
+      handleSend(transcript);
     };
 
     recognition.onerror = (event: any) => {
@@ -1862,32 +1856,122 @@ const ChatInterface = ({ unit, isSpeaking, setIsSpeaking, onAdminClick, greetFnR
     const cleanText = stripMarkdown(text);
     if (!cleanText || requestId !== currentRequestIdRef.current) return;
 
-    console.log("Speaking text:", cleanText.substring(0, 50) + "...");
-    
-    // Stop any current speaking (but don't clear queue if it's the same request)
-    // Actually, we want to play them in sequence, so we don't call stopSpeaking here
-    // stopSpeaking() is called at the start of handleSend
+    const controller = new AbortController();
+    ttsAbortRef.current = controller;
 
-    // Dùng Google Cloud TTS (gọi trực tiếp từ browser, giọng nữ Việt Nam)
+    let pcmCtx: AudioContext | null = null;
+    let nextPlayTime = 0;
+    let scheduledCount = 0;
+    let endedCount = 0;
+    let streamFinished = false;
+    let usedPcmStream = false;
+    let resolvePcmPlayback: (() => void) | null = null;
+
+    const maybeFinishPcm = () => {
+      if (streamFinished && endedCount >= scheduledCount && resolvePcmPlayback) {
+        const done = resolvePcmPlayback;
+        resolvePcmPlayback = null;
+        setIsSpeaking(false);
+        done();
+      }
+    };
+
     try {
-      const base64Audio = await generateSpeech(cleanText, unit.voice_name || 'Kore');
+      const pcmDonePromise = new Promise<void>((resolve) => {
+        resolvePcmPlayback = resolve;
+      });
 
-      if (!base64Audio) {
-        console.warn("Gemini TTS returned no audio, falling back to system TTS");
-        await fallbackToSystemTTS(cleanText);
+      const result = await streamSpeechAudio(cleanText, unit.voice_name || 'Kore', {
+        signal: controller.signal,
+        onWav: async (wavDataUrl) => {
+          if (requestId !== currentRequestIdRef.current) return;
+          await playMp3Audio(wavDataUrl);
+        },
+        onPcmChunk: (base64Pcm, sampleRate) => {
+          if (requestId !== currentRequestIdRef.current || controller.signal.aborted) return;
+
+          if (!pcmCtx) {
+            const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+            pcmCtx = new AudioCtx({ sampleRate });
+            pcmAudioCtxRef.current = pcmCtx;
+            nextPlayTime = pcmCtx.currentTime + 0.04;
+            setIsSpeaking(true);
+            usedPcmStream = true;
+          }
+
+          if (pcmCtx.state === 'suspended') {
+            pcmCtx.resume().catch(() => {});
+          }
+
+          // Decode base64 raw 16-bit signed little-endian PCM to Float32
+          const binary = atob(base64Pcm);
+          const byteLen = binary.length;
+          const bytes = new Uint8Array(byteLen);
+          for (let i = 0; i < byteLen; i++) {
+            bytes[i] = binary.charCodeAt(i);
+          }
+          const sampleCount = Math.floor(byteLen / 2);
+          if (sampleCount <= 0) return;
+
+          const dataView = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
+          const float32 = new Float32Array(sampleCount);
+          for (let i = 0; i < sampleCount; i++) {
+            float32[i] = dataView.getInt16(i * 2, true) / 32768;
+          }
+
+          const audioBuffer = pcmCtx.createBuffer(1, sampleCount, sampleRate);
+          audioBuffer.copyToChannel(float32, 0);
+
+          const source = pcmCtx.createBufferSource();
+          source.buffer = audioBuffer;
+          source.connect(pcmCtx.destination);
+
+          const startAt = Math.max(pcmCtx.currentTime + 0.02, nextPlayTime);
+          nextPlayTime = startAt + audioBuffer.duration;
+          scheduledCount++;
+          pcmSourcesRef.current.push(source);
+
+          source.onended = () => {
+            endedCount++;
+            pcmSourcesRef.current = pcmSourcesRef.current.filter((s) => s !== source);
+            maybeFinishPcm();
+          };
+          source.start(startAt);
+        },
+      });
+
+      streamFinished = true;
+
+      if (usedPcmStream) {
+        maybeFinishPcm();
+        await pcmDonePromise;
+        if (pcmCtx && pcmAudioCtxRef.current === pcmCtx) {
+          pcmCtx.close().catch(() => {});
+          pcmAudioCtxRef.current = null;
+        }
         return;
       }
 
-      if (requestId !== currentRequestIdRef.current) return;
-
-      console.log("Audio data received, length:", base64Audio.length);
-      await playMp3Audio(base64Audio);
-    } catch (error) {
-      console.error("Gemini TTS failed, falling back to system TTS:", error);
-      try {
+      if (!result.played && requestId === currentRequestIdRef.current) {
+        console.warn("Gemini TTS unavailable, falling back to system TTS");
         await fallbackToSystemTTS(cleanText);
-      } catch (e) {
-        console.error("System TTS also failed:", e);
+      }
+    } catch (error) {
+      if (pcmCtx && pcmAudioCtxRef.current === pcmCtx) {
+        pcmCtx.close().catch(() => {});
+        pcmAudioCtxRef.current = null;
+      }
+      if (requestId === currentRequestIdRef.current) {
+        console.warn("Gemini TTS failed, falling back to system TTS:", error);
+        try {
+          await fallbackToSystemTTS(cleanText);
+        } catch (e) {
+          console.error("System TTS also failed:", e);
+        }
+      }
+    } finally {
+      if (ttsAbortRef.current === controller) {
+        ttsAbortRef.current = null;
       }
     }
   };
@@ -1988,6 +2072,22 @@ const ChatInterface = ({ unit, isSpeaking, setIsSpeaking, onAdminClick, greetFnR
   };
 
   const stopSpeaking = () => {
+    // Abort any in-flight TTS stream
+    if (ttsAbortRef.current) {
+      ttsAbortRef.current.abort();
+      ttsAbortRef.current = null;
+    }
+    // Stop all scheduled streaming PCM audio sources
+    if (pcmSourcesRef.current.length > 0) {
+      for (const src of pcmSourcesRef.current) {
+        try { src.stop(); } catch {}
+      }
+      pcmSourcesRef.current = [];
+    }
+    if (pcmAudioCtxRef.current) {
+      pcmAudioCtxRef.current.close().catch(() => {});
+      pcmAudioCtxRef.current = null;
+    }
     // Cancel all Web Speech API utterances first
     if (window.speechSynthesis) {
       window.speechSynthesis.cancel();
@@ -2038,7 +2138,7 @@ const ChatInterface = ({ unit, isSpeaking, setIsSpeaking, onAdminClick, greetFnR
     let fullAiResponse = '';
 
     try {
-      const stream = getChatResponseStream(textToSend, unit.training_text, knowledgeBaseRef.current, unit.name, unit.id);
+      const stream = getChatResponseStream(textToSend, unit.training_text, '', unit.name, unit.id);
       
       setIsAiThinking(false); // Hide thinking indicator once stream starts
 

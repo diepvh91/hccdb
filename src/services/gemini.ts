@@ -82,6 +82,114 @@ export async function generateSpeech(text: string, voiceName: string = "Kore"): 
   return result.audioData;
 }
 
+export interface StreamSpeechCallbacks {
+  onWav: (wavDataUrl: string) => Promise<void>;
+  onPcmChunk: (base64Pcm: string, sampleRate: number) => void;
+  signal?: AbortSignal;
+}
+
+export async function streamSpeechAudio(
+  text: string,
+  voiceName: string = "Kore",
+  callbacks: StreamSpeechCallbacks
+): Promise<{ played: boolean; quotaExceeded?: boolean; error?: string }> {
+  const normalized = text.trim();
+  if (!normalized) return { played: false };
+
+  const cacheKey = `${voiceName}::${normalized}`;
+  const cached = clientTtsCache.get(cacheKey);
+  if (cached) {
+    await callbacks.onWav(cached);
+    return { played: true };
+  }
+
+  try {
+    const response = await fetch("/api/tts/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: normalized, voiceName }),
+      signal: callbacks.signal,
+    });
+
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({}));
+      const isQuota =
+        response.status === 429 ||
+        err?.code === "QUOTA_EXCEEDED" ||
+        String(err?.error || "").includes("429");
+      return {
+        played: false,
+        quotaExceeded: isQuota,
+        error: err?.error || `HTTP ${response.status}`,
+      };
+    }
+
+    if (!response.body) {
+      return { played: false, error: "Empty audio stream" };
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let receivedAny = false;
+
+    const handleLine = async (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line.startsWith("data:")) return;
+      const dataStr = line.slice(5).trim();
+      if (!dataStr || dataStr === "[DONE]") return;
+
+      let parsed: { wav?: string; mimeType?: string; pcm?: string; sampleRate?: number; error?: string };
+      try {
+        parsed = JSON.parse(dataStr);
+      } catch {
+        return;
+      }
+
+      if (parsed.error) {
+        throw new Error(parsed.error);
+      }
+
+      if (parsed.wav) {
+        receivedAny = true;
+        const dataUrl = `data:${parsed.mimeType || "audio/wav"};base64,${parsed.wav}`;
+        if (clientTtsCache.size >= 30) {
+          const firstKey = clientTtsCache.keys().next().value;
+          if (firstKey) clientTtsCache.delete(firstKey);
+        }
+        clientTtsCache.set(cacheKey, dataUrl);
+        await callbacks.onWav(dataUrl);
+      } else if (parsed.pcm) {
+        receivedAny = true;
+        callbacks.onPcmChunk(parsed.pcm, parsed.sampleRate || 24000);
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        await handleLine(line);
+      }
+    }
+
+    if (buffer.trim()) {
+      await handleLine(buffer);
+    }
+
+    return { played: receivedAny };
+  } catch (error: any) {
+    if (error?.name === "AbortError") {
+      return { played: true };
+    }
+    console.warn("Streaming TTS unavailable:", error?.message || error);
+    return { played: false, error: error?.message };
+  }
+}
+
 export async function* getChatResponseStream(
   message: string,
   trainingContext: string,
@@ -96,7 +204,6 @@ export async function* getChatResponseStream(
       body: JSON.stringify({
         message,
         trainingContext,
-        knowledgeBase,
         unitName,
         unitId,
       }),

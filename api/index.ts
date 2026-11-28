@@ -1,9 +1,10 @@
 import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { createClient } from "@libsql/client";
 import { put, del } from "@vercel/blob";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import crypto from "crypto";
 import bcrypt from "bcryptjs";
+import { kbIndex, selectRelevantUploadedDocs } from "../kbSearch.ts";
 
 async function getGeminiApiKey(): Promise<string> {
   try {
@@ -413,23 +414,30 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               })
             : await db.execute("SELECT filename, content FROM documents WHERE unit_id IS NULL ORDER BY created_at DESC");
         if (docsResult.rows.length > 0) {
-          uploadedDocsText = docsResult.rows
-            .map((row: any) => `### Tài liệu: ${row.filename}\n${row.content}`)
-            .join("\n\n---\n\n");
+          const docItems = docsResult.rows.map((row: any) => ({
+            filename: String(row.filename || ""),
+            content: String(row.content || ""),
+          }));
+          uploadedDocsText = selectRelevantUploadedDocs(message, docItems, 24000);
         }
       } catch {}
+
+      const relevantKb = kbIndex.search(message, 7, 14000) || String(knowledgeBase || "").slice(0, 14000);
 
       const ai = createGeminiClient(apiKey);
       const systemInstruction = buildChatSystemInstruction(
         String(unitName || "Đơn vị"),
         String(trainingContext || ""),
         uploadedDocsText,
-        String(knowledgeBase || "")
+        relevantKb
       );
       const responseStream = await ai.models.generateContentStream({
-        model: "gemini-4-hydrogen",
+        model: "gemini-3.1-flash-lite",
         contents: { parts: [{ text: message }] },
-        config: { systemInstruction },
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        },
       });
 
       res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
