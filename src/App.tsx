@@ -24,7 +24,10 @@ import {
   Volume2,
   VolumeX,
   Building2,
-  MapPin
+  MapPin,
+  Upload,
+  Eye,
+  X
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { getChatResponse, getChatResponseStream, generateSpeech, clearApiKeyCache } from './services/gemini';
@@ -41,6 +44,18 @@ interface Unit {
   pdf_url: string;
   training_text: string;
   is_deployed: number;
+  created_at: string;
+}
+
+interface UploadedDocument {
+  id: number;
+  filename: string;
+  file_type: 'pdf' | 'md';
+  file_size: number;
+  unit_id: number | null;
+  char_count: number;
+  preview: string;
+  content?: string;
   created_at: string;
 }
 
@@ -177,10 +192,24 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
   const [isApiKeySaving, setIsApiKeySaving] = useState(false);
   const [apiKeyMsg, setApiKeyMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  // Knowledge Documents (PDF / MD)
+  const [documents, setDocuments] = useState<UploadedDocument[]>([]);
+  const [selectedDocUnitId, setSelectedDocUnitId] = useState<string>('');
+  const [isDocUploading, setIsDocUploading] = useState(false);
+  const [docUploadStatus, setDocUploadStatus] = useState('');
+  const [docMsg, setDocMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [isDraggingDoc, setIsDraggingDoc] = useState(false);
+  const [previewDoc, setPreviewDoc] = useState<UploadedDocument | null>(null);
+  const [isLoadingPreview, setIsLoadingPreview] = useState(false);
+  const [confirmDeleteDocId, setConfirmDeleteDocId] = useState<number | null>(null);
+  const [isExtractingUnitDoc, setIsExtractingUnitDoc] = useState(false);
+  const [unitDocMsg, setUnitDocMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
   useEffect(() => {
     fetchUnits();
     fetchAdmins();
     fetchApiKey();
+    fetchDocuments();
     // Cleanup object URLs on unmount
     return () => {
       Object.values(previews).forEach((url: any) => {
@@ -188,6 +217,177 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
       });
     };
   }, []);
+
+  const fetchDocuments = async () => {
+    try {
+      const res = await fetch('/api/documents');
+      if (res.ok) {
+        const data = await res.json();
+        setDocuments(Array.isArray(data) ? data : []);
+      }
+    } catch (error) {
+      console.error("Error fetching documents:", error);
+    }
+  };
+
+  const readFileAsBase64 = (file: File): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = reader.result as string;
+        const base64 = result.includes(',') ? result.split(',')[1] : result;
+        resolve(base64);
+      };
+      reader.onerror = () => reject(new Error('Không thể đọc tệp'));
+      reader.readAsDataURL(file);
+    });
+  };
+
+  const formatFileSize = (bytes: number) => {
+    if (!bytes) return '0 KB';
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  };
+
+  const handleDocumentFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+
+    setDocMsg(null);
+    setIsDocUploading(true);
+
+    let successCount = 0;
+    const errors: string[] = [];
+
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      const lower = file.name.toLowerCase();
+      if (!lower.endsWith('.pdf') && !lower.endsWith('.md')) {
+        errors.push(`${file.name}: chỉ hỗ trợ file .pdf hoặc .md`);
+        continue;
+      }
+      if (file.size > 20 * 1024 * 1024) {
+        errors.push(`${file.name}: vượt quá giới hạn 20MB`);
+        continue;
+      }
+
+      setDocUploadStatus(
+        lower.endsWith('.pdf')
+          ? `Đang trích xuất PDF (${i + 1}/${files.length}): ${file.name}...`
+          : `Đang tải lên (${i + 1}/${files.length}): ${file.name}...`
+      );
+
+      try {
+        const fileData = await readFileAsBase64(file);
+        const res = await fetch('/api/documents', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileName: file.name,
+            fileData,
+            unitId: selectedDocUnitId ? Number(selectedDocUnitId) : null,
+          }),
+        });
+        const data = await res.json();
+        if (res.ok) {
+          successCount++;
+        } else {
+          errors.push(`${file.name}: ${data.error || 'Lỗi không xác định'}`);
+        }
+      } catch {
+        errors.push(`${file.name}: không thể kết nối tới máy chủ`);
+      }
+    }
+
+    setIsDocUploading(false);
+    setDocUploadStatus('');
+    await fetchDocuments();
+
+    if (successCount > 0 && errors.length === 0) {
+      setDocMsg({ type: 'success', text: `Đã tải lên thành công ${successCount} tài liệu. Trợ lý AI có thể sử dụng ngay lập tức.` });
+    } else if (successCount > 0 && errors.length > 0) {
+      setDocMsg({ type: 'error', text: `Thành công ${successCount} tệp. Lỗi: ${errors.join('; ')}` });
+    } else if (errors.length > 0) {
+      setDocMsg({ type: 'error', text: errors.join('; ') });
+    }
+  };
+
+  const handlePreviewDocument = async (id: number) => {
+    setIsLoadingPreview(true);
+    try {
+      const res = await fetch(`/api/documents/${id}`);
+      if (res.ok) {
+        const data = await res.json();
+        setPreviewDoc(data);
+      }
+    } catch (error) {
+      console.error('Error loading document preview:', error);
+    } finally {
+      setIsLoadingPreview(false);
+    }
+  };
+
+  const handleDeleteDocument = async (id: number) => {
+    try {
+      const res = await fetch(`/api/documents/${id}`, { method: 'DELETE' });
+      if (res.ok) {
+        setConfirmDeleteDocId(null);
+        setDocuments(prev => prev.filter(d => d.id !== id));
+        if (previewDoc?.id === id) setPreviewDoc(null);
+        setDocMsg({ type: 'success', text: 'Đã xóa tài liệu khỏi hệ thống.' });
+      }
+    } catch (error) {
+      console.error('Delete document error:', error);
+      setDocMsg({ type: 'error', text: 'Không thể xóa tài liệu.' });
+    }
+  };
+
+  const handleExtractUnitDocument = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const lower = file.name.toLowerCase();
+    if (!lower.endsWith('.pdf') && !lower.endsWith('.md')) {
+      setUnitDocMsg({ type: 'error', text: 'Chỉ hỗ trợ tệp định dạng .pdf hoặc .md' });
+      return;
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      setUnitDocMsg({ type: 'error', text: 'Tệp quá lớn. Vui lòng chọn tệp dưới 20MB.' });
+      return;
+    }
+
+    setIsExtractingUnitDoc(true);
+    setUnitDocMsg(null);
+    try {
+      const fileData = await readFileAsBase64(file);
+      const res = await fetch('/api/documents/extract', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileName: file.name, fileData }),
+      });
+      const data = await res.json();
+      if (res.ok && data.content) {
+        setEditingUnit(prev => {
+          const existing = prev?.training_text?.trim();
+          const separator = existing ? '\n\n---\n\n' : '';
+          return {
+            ...prev,
+            pdf_url: file.name,
+            training_text: `${existing || ''}${separator}# ${file.name}\n\n${data.content}`,
+          };
+        });
+        setUnitDocMsg({ type: 'success', text: `Đã trích xuất nội dung từ ${file.name} vào nội dung huấn luyện.` });
+      } else {
+        setUnitDocMsg({ type: 'error', text: data.error || 'Không thể trích xuất nội dung tệp.' });
+      }
+    } catch {
+      setUnitDocMsg({ type: 'error', text: 'Không thể kết nối tới máy chủ.' });
+    } finally {
+      setIsExtractingUnitDoc(false);
+    }
+  };
 
   const fetchUnits = async () => {
     try {
@@ -433,7 +633,7 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
           </div>
         </header>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
           <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-100">
             <p className="text-slate-500 text-sm mb-1">Tổng đơn vị</p>
             <h2 className="text-4xl font-bold text-slate-800">{units.length}</h2>
@@ -441,6 +641,195 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
           <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-100">
             <p className="text-slate-500 text-sm mb-1">Đã triển khai</p>
             <h2 className="text-4xl font-bold text-slate-800">{units.filter(u => u.is_deployed).length}</h2>
+          </div>
+          <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-100">
+            <p className="text-slate-500 text-sm mb-1">Tài liệu kiến thức (PDF / MD)</p>
+            <h2 className="text-4xl font-bold text-slate-800">{documents.length}</h2>
+          </div>
+        </div>
+
+        {/* Documents Upload Section (PDF / Markdown) */}
+        <div className="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden mb-6">
+          <div className="p-4 border-b border-slate-100 flex flex-wrap justify-between items-center gap-3 bg-slate-50/50">
+            <div>
+              <h3 className="font-bold text-slate-800 flex items-center gap-2">
+                <FileText size={18} className="text-red-600" /> Tài liệu kiến thức AI (PDF / Markdown)
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Tải lên tài liệu thủ tục hành chính dạng .pdf hoặc .md để trợ lý AI tra cứu và trả lời ngay lập tức.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <label className="text-xs font-medium text-slate-600">Phạm vi áp dụng:</label>
+              <select
+                value={selectedDocUnitId}
+                onChange={(e) => setSelectedDocUnitId(e.target.value)}
+                disabled={isDocUploading}
+                className="px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-sm text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+              >
+                <option value="">Tất cả đơn vị (Dùng chung)</option>
+                {units.map(u => (
+                  <option key={u.id} value={u.id}>{u.name} ({u.subdomain})</option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="p-5 space-y-4">
+            <label
+              onDragOver={(e) => { e.preventDefault(); setIsDraggingDoc(true); }}
+              onDragLeave={() => setIsDraggingDoc(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDraggingDoc(false);
+                if (!isDocUploading && e.dataTransfer.files?.length) {
+                  handleDocumentFiles(e.dataTransfer.files);
+                }
+              }}
+              className={`flex flex-col items-center justify-center gap-2 p-6 border-2 border-dashed rounded-2xl transition-all cursor-pointer ${
+                isDocUploading
+                  ? 'border-blue-400 bg-blue-50/60 cursor-wait'
+                  : isDraggingDoc
+                    ? 'border-blue-500 bg-blue-50'
+                    : 'border-slate-200 hover:border-blue-400 hover:bg-slate-50/70'
+              }`}
+            >
+              <input
+                type="file"
+                accept=".pdf,.md,application/pdf,text/markdown"
+                multiple
+                disabled={isDocUploading}
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files?.length) {
+                    handleDocumentFiles(e.target.files);
+                  }
+                  e.target.value = '';
+                }}
+              />
+              <div className="w-12 h-12 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
+                {isDocUploading ? (
+                  <div className="w-6 h-6 border-2 border-blue-600 border-t-transparent rounded-full animate-spin" />
+                ) : (
+                  <Upload size={22} />
+                )}
+              </div>
+              <p className="text-sm font-semibold text-slate-700 text-center">
+                {isDocUploading ? docUploadStatus : 'Kéo thả hoặc nhấn để chọn file PDF / Markdown (.pdf, .md)'}
+              </p>
+              <p className="text-xs text-slate-400 text-center">
+                Hỗ trợ chọn nhiều tệp cùng lúc · Tối đa 20MB mỗi tệp · Tự động trích xuất nội dung PDF tiếng Việt
+              </p>
+            </label>
+
+            {docMsg && (
+              <div className={`px-4 py-2.5 rounded-xl text-sm flex items-center justify-between ${
+                docMsg.type === 'success'
+                  ? 'bg-green-50 border border-green-200 text-green-700'
+                  : 'bg-red-50 border border-red-200 text-red-600'
+              }`}>
+                <span>{docMsg.text}</span>
+                <button type="button" onClick={() => setDocMsg(null)} className="ml-3 opacity-60 hover:opacity-100">
+                  <X size={16} />
+                </button>
+              </div>
+            )}
+
+            {documents.length === 0 ? (
+              <div className="text-center py-6 text-sm text-slate-400">
+                Chưa có tài liệu nào được tải lên. Hãy tải file .pdf hoặc .md ở khung phía trên.
+              </div>
+            ) : (
+              <div className="overflow-x-auto border border-slate-100 rounded-xl">
+                <table className="w-full text-left">
+                  <thead>
+                    <tr className="text-slate-400 text-xs uppercase tracking-wider border-b border-slate-100 bg-slate-50/50">
+                      <th className="px-4 py-3 font-semibold">Tên tài liệu</th>
+                      <th className="px-4 py-3 font-semibold">Loại</th>
+                      <th className="px-4 py-3 font-semibold">Áp dụng cho</th>
+                      <th className="px-4 py-3 font-semibold">Dung lượng / Ký tự</th>
+                      <th className="px-4 py-3 font-semibold">Ngày tải</th>
+                      <th className="px-4 py-3 font-semibold text-right">Thao tác</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {documents.map(doc => {
+                      const matchedUnit = doc.unit_id ? units.find(u => u.id === doc.unit_id) : null;
+                      return (
+                        <tr key={doc.id} className="hover:bg-slate-50/60 transition-colors">
+                          <td className="px-4 py-3">
+                            <div className="flex items-center gap-2.5">
+                              <FileText size={16} className={doc.file_type === 'pdf' ? 'text-red-500 shrink-0' : 'text-blue-500 shrink-0'} />
+                              <div className="min-w-0">
+                                <p className="text-sm font-medium text-slate-800 truncate max-w-xs" title={doc.filename}>
+                                  {doc.filename}
+                                </p>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <span className={`inline-flex px-2 py-0.5 rounded-md text-xs font-bold uppercase ${
+                              doc.file_type === 'pdf'
+                                ? 'bg-red-50 text-red-600 border border-red-100'
+                                : 'bg-blue-50 text-blue-600 border border-blue-100'
+                            }`}>
+                              {doc.file_type}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 text-sm text-slate-600">
+                            {matchedUnit ? matchedUnit.name : 'Tất cả đơn vị'}
+                          </td>
+                          <td className="px-4 py-3 text-xs text-slate-500">
+                            {formatFileSize(doc.file_size)} · {Number(doc.char_count || 0).toLocaleString('vi-VN')} ký tự
+                          </td>
+                          <td className="px-4 py-3 text-xs text-slate-500">
+                            {new Date(doc.created_at).toLocaleDateString('vi-VN')}
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <div className="flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handlePreviewDocument(doc.id)}
+                                disabled={isLoadingPreview}
+                                className="px-2.5 py-1.5 text-xs font-medium text-blue-600 hover:bg-blue-50 rounded-lg inline-flex items-center gap-1 transition-colors"
+                              >
+                                <Eye size={14} /> Xem
+                              </button>
+                              {confirmDeleteDocId === doc.id ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteDocument(doc.id)}
+                                    className="px-2.5 py-1.5 text-xs font-semibold bg-red-600 text-white hover:bg-red-700 rounded-lg transition-colors"
+                                  >
+                                    Xác nhận xóa
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteDocId(null)}
+                                    className="px-2 py-1.5 text-xs text-slate-500 hover:bg-slate-100 rounded-lg transition-colors"
+                                  >
+                                    Hủy
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteDocId(doc.id)}
+                                  className="px-2.5 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 rounded-lg inline-flex items-center gap-1 transition-colors"
+                                >
+                                  <Trash2 size={14} /> Xóa
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
 
@@ -772,12 +1161,46 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
                 </div>
 
                 <div className="space-y-2">
-                  <label className="text-sm font-semibold text-slate-700">Nội dung huấn luyện AI</label>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-sm font-semibold text-slate-700">Nội dung huấn luyện AI</label>
+                    <label className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                      isExtractingUnitDoc
+                        ? 'bg-blue-50 text-blue-600 cursor-wait'
+                        : 'bg-slate-100 text-slate-700 hover:bg-blue-50 hover:text-blue-600'
+                    }`}>
+                      <input
+                        type="file"
+                        accept=".pdf,.md,application/pdf,text/markdown"
+                        disabled={isExtractingUnitDoc}
+                        className="hidden"
+                        onChange={handleExtractUnitDocument}
+                      />
+                      {isExtractingUnitDoc ? (
+                        <>
+                          <div className="w-3.5 h-3.5 border-2 border-blue-600 border-t-transparent rounded-full animate-spin" />
+                          Đang trích xuất...
+                        </>
+                      ) : (
+                        <>
+                          <Upload size={14} /> Nhập từ file PDF / MD
+                        </>
+                      )}
+                    </label>
+                  </div>
+                  {unitDocMsg && (
+                    <div className={`px-3 py-2 rounded-lg text-xs ${
+                      unitDocMsg.type === 'success'
+                        ? 'bg-green-50 border border-green-200 text-green-700'
+                        : 'bg-red-50 border border-red-200 text-red-600'
+                    }`}>
+                      {unitDocMsg.text}
+                    </div>
+                  )}
                   <textarea 
-                    className="w-full px-4 py-2 border border-slate-200 rounded-lg focus:ring-2 focus:ring-blue-500/20 outline-none min-h-[120px]"
+                    className="w-full px-4 py-2 border border-slate-200 rounded-lg focus:ring-2 focus:ring-blue-500/20 outline-none min-h-[140px]"
                     value={editingUnit?.training_text || ''}
                     onChange={e => setEditingUnit({...editingUnit, training_text: e.target.value})}
-                    placeholder="Nhập các quy tắc, thông tin đặc thù của đơn vị..."
+                    placeholder="Nhập các quy tắc, thông tin đặc thù của đơn vị hoặc tải lên file .pdf / .md..."
                   />
                 </div>
 
@@ -886,6 +1309,48 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
           </div>
         )}
       </AnimatePresence>
+
+      {/* Document Preview Modal */}
+      <AnimatePresence>
+        {previewDoc && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setPreviewDoc(null)}
+              className="absolute inset-0 bg-slate-900/40 backdrop-blur-sm"
+            />
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.95, opacity: 0 }}
+              className="relative bg-white w-full max-w-3xl rounded-2xl shadow-2xl overflow-hidden max-h-[85vh] flex flex-col"
+            >
+              <div className="p-5 border-b border-slate-100 flex justify-between items-center gap-3">
+                <div className="min-w-0">
+                  <h3 className="text-base font-bold text-slate-800 truncate">{previewDoc.filename}</h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {previewDoc.file_type.toUpperCase()} · {formatFileSize(previewDoc.file_size)} · {(previewDoc.content?.length || 0).toLocaleString('vi-VN')} ký tự
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPreviewDoc(null)}
+                  className="p-2 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg transition-colors"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+              <div className="p-5 overflow-y-auto flex-1 bg-slate-50">
+                <pre className="whitespace-pre-wrap break-words font-sans text-sm text-slate-700 leading-relaxed bg-white p-5 rounded-xl border border-slate-200">
+                  {previewDoc.content}
+                </pre>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };
@@ -918,7 +1383,8 @@ const ChatInterface = ({ unit, isSpeaking, setIsSpeaking, onAdminClick, greetFnR
       setIsSpeaking(true);
       const audioData = await generateSpeech(greeting);
       if (audioData) {
-        const audio = new Audio(`data:audio/mp3;base64,${audioData}`);
+        const audioSrc = audioData.startsWith('data:') ? audioData : `data:audio/wav;base64,${audioData}`;
+        const audio = new Audio(audioSrc);
         audio.playbackRate = 1.0;
         await audio.play();
         await new Promise(resolve => { audio.onended = resolve; });
@@ -1255,7 +1721,8 @@ const ChatInterface = ({ unit, isSpeaking, setIsSpeaking, onAdminClick, greetFnR
 
   const playMp3Audio = (base64Data: string) => {
     return new Promise<void>((resolve, reject) => {
-      const audio = new Audio(`data:audio/mp3;base64,${base64Data}`);
+      const audioSrc = base64Data.startsWith('data:') ? base64Data : `data:audio/wav;base64,${base64Data}`;
+      const audio = new Audio(audioSrc);
       audio.playbackRate = 1.0;
       audioRef.current = audio;
       audio.onplay = () => setIsSpeaking(true);
@@ -1398,7 +1865,7 @@ const ChatInterface = ({ unit, isSpeaking, setIsSpeaking, onAdminClick, greetFnR
     let fullAiResponse = '';
 
     try {
-      const stream = getChatResponseStream(textToSend, unit.training_text, knowledgeBaseRef.current, unit.name);
+      const stream = getChatResponseStream(textToSend, unit.training_text, knowledgeBaseRef.current, unit.name, unit.id);
       
       setIsAiThinking(false); // Hide thinking indicator once stream starts
 
@@ -1616,28 +2083,54 @@ const UserWebcam = ({ onMotionDetected }: { onMotionDetected: () => void }) => {
   onMotionRef.current = onMotionDetected;
 
   useEffect(() => {
+    let cancelled = false;
     let stream: MediaStream | null = null;
+    const videoEl = videoRef.current;
 
     const startCamera = async () => {
+      if (!navigator.mediaDevices?.getUserMedia) return;
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
+        const mediaStream = await navigator.mediaDevices.getUserMedia({
           video: { width: { ideal: 320 }, height: { ideal: 240 }, facingMode: 'user' },
           audio: false,
         });
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          await videoRef.current.play();
+
+        if (cancelled) {
+          mediaStream.getTracks().forEach(track => track.stop());
+          return;
+        }
+
+        stream = mediaStream;
+        const video = videoRef.current;
+        if (!video) {
+          mediaStream.getTracks().forEach(track => track.stop());
+          return;
+        }
+
+        video.srcObject = mediaStream;
+        try {
+          await video.play();
+        } catch (playErr: any) {
+          if (playErr?.name !== 'AbortError' && !cancelled) {
+            console.error("Camera error:", playErr);
+          }
         }
       } catch (err) {
-        console.error("Camera error:", err);
+        if (!cancelled) {
+          console.error("Camera error:", err);
+        }
       }
     };
 
     startCamera();
 
     return () => {
+      cancelled = true;
       if (stream) {
         stream.getTracks().forEach(track => track.stop());
+      }
+      if (videoEl && videoEl.srcObject === stream) {
+        videoEl.srcObject = null;
       }
     };
   }, []);

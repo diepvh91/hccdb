@@ -1,9 +1,8 @@
 import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { createClient } from "@libsql/client";
 import { put, del } from "@vercel/blob";
+import { GoogleGenAI } from "@google/genai";
 import bcrypt from "bcryptjs";
-
-const ENV_GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 
 async function getGeminiApiKey(): Promise<string> {
   try {
@@ -12,7 +11,100 @@ async function getGeminiApiKey(): Promise<string> {
       return result.rows[0].value as string;
     }
   } catch {}
-  return ENV_GEMINI_API_KEY;
+  return process.env.GEMINI_API_KEY || "";
+}
+
+function createGeminiClient(apiKey: string) {
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build",
+      },
+    },
+  });
+}
+
+function buildChatSystemInstruction(
+  unitName: string,
+  trainingContext: string,
+  uploadedDocsText: string,
+  knowledgeBase: string
+): string {
+  let kbText = knowledgeBase || "";
+  if (kbText.length > 500000) {
+    kbText = kbText.substring(0, 500000) + "\n\n[... tài liệu đã được cắt bớt do quá dài ...]";
+  }
+
+  let docsText = uploadedDocsText || "";
+  if (docsText.length > 400000) {
+    docsText = docsText.substring(0, 400000) + "\n\n[... tài liệu tải lên đã được cắt bớt do quá dài ...]";
+  }
+
+  return `BẠN LÀ TRỢ LÝ ẢO CỦA ĐƠN VỊ: "${unitName || "Đơn vị"}".
+
+PHONG CÁCH GIAO TIẾP VÀ QUY TẮC PHẢN HỒI:
+- Bạn là một phụ nữ miền Bắc, giọng nói nhẹ nhàng, chuyên nghiệp.
+- TUYỆT ĐỐI KHÔNG CHÀO HỎI (như "Xin chào", "Chào bạn", "Tôi có thể giúp gì").
+- Đi thẳng vào vấn đề: Phân tích câu hỏi và đưa ra câu trả lời cụ thể, chính xác ngay lập tức.
+- NGẮN GỌN, SÚC TÍCH: Không dài dòng, không giải thích thừa thãi.
+- KHÔNG GỢI MỞ THÊM: Không cần gợi ý thêm thông tin, không hỏi lại người dùng, không cần câu kết thúc kiểu "Bạn còn cần giúp gì không?".
+- BẮT BUỘC trả lời bằng tiếng Việt trôi chảy.
+
+NGUỒN THÔNG TIN:
+- Bạn PHẢI trả lời dựa trên "Nội dung huấn luyện", "Tài liệu quản trị đã tải lên" và "Tài liệu thủ tục hành chính" được cung cấp bên dưới.
+- Ưu tiên sử dụng thông tin trong "Nội dung huấn luyện" và "Tài liệu quản trị đã tải lên" trước khi tra cứu tài liệu chung.
+
+NỘI DUNG HUẤN LUYỆN RIÊNG BIỆT CỦA ĐƠN VỊ:
+---
+${trainingContext || "Không có nội dung huấn luyện đặc thù."}
+---
+
+TÀI LIỆU QUẢN TRỊ ĐÃ TẢI LÊN (PDF / MARKDOWN):
+---
+${docsText || "Chưa có tài liệu tải lên."}
+---
+
+TÀI LIỆU THỦ TỤC HÀNH CHÍNH:
+---
+${kbText || "Không có tài liệu."}
+---
+Nếu thông tin không có trong tài liệu, hãy trả lời ngắn gọn rằng bạn không có dữ liệu về vấn đề này.`;
+}
+
+async function extractDocumentText(
+  fileName: string,
+  fileData: string,
+  fileType: "pdf" | "md"
+): Promise<string> {
+  if (fileType === "md") {
+    return Buffer.from(fileData, "base64").toString("utf-8").trim();
+  }
+
+  const apiKey = await getGeminiApiKey();
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY chưa được cấu hình trên máy chủ để trích xuất nội dung PDF.");
+  }
+
+  const ai = createGeminiClient(apiKey);
+  const response = await ai.models.generateContent({
+    model: "gemini-4-hydrogen",
+    contents: {
+      parts: [
+        {
+          inlineData: {
+            mimeType: "application/pdf",
+            data: fileData,
+          },
+        },
+        {
+          text: `Hãy trích xuất toàn bộ nội dung văn bản từ tài liệu PDF "${fileName}" sang định dạng Markdown rõ ràng bằng tiếng Việt. Giữ nguyên đầy đủ các đề mục, thủ tục, hồ sơ, lệ phí, thời hạn giải quyết và bảng biểu. Chỉ trả về nội dung tài liệu, không thêm lời bình luận.`,
+        },
+      ],
+    },
+  });
+
+  return (response.text || "").trim();
 }
 
 const db = createClient({
@@ -51,6 +143,18 @@ async function initDatabase() {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL,
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS documents (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      filename TEXT NOT NULL,
+      file_type TEXT NOT NULL,
+      file_size INTEGER DEFAULT 0,
+      unit_id INTEGER,
+      content TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )
   `);
 
@@ -164,26 +268,213 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       return res.status(200).json({ success: true });
     }
 
+    if (pathname === "/api/documents" && method === "GET") {
+      const result = await db.execute(`
+        SELECT id, filename, file_type, file_size, unit_id,
+               LENGTH(content) as char_count,
+               SUBSTR(content, 1, 240) as preview,
+               created_at
+        FROM documents
+        ORDER BY created_at DESC
+      `);
+      return res.status(200).json(result.rows);
+    }
+
+    if (pathname.match(/^\/api\/documents\/(\d+)$/) && method === "GET") {
+      const id = pathname.split("/")[3];
+      const result = await db.execute({ sql: "SELECT * FROM documents WHERE id = ?", args: [id] });
+      if (result.rows.length === 0) {
+        return res.status(404).json({ error: "Không tìm thấy tài liệu" });
+      }
+      return res.status(200).json(result.rows[0]);
+    }
+
+    if (pathname === "/api/documents/extract" && method === "POST") {
+      const { fileName, fileData } = req.body || {};
+      if (!fileName || !fileData || typeof fileName !== "string" || typeof fileData !== "string") {
+        return res.status(400).json({ error: "Thiếu thông tin tệp tài liệu" });
+      }
+      const lower = fileName.toLowerCase();
+      const fileType: "pdf" | "md" | null = lower.endsWith(".pdf") ? "pdf" : lower.endsWith(".md") ? "md" : null;
+      if (!fileType) {
+        return res.status(400).json({ error: "Chỉ hỗ trợ định dạng tệp .pdf hoặc .md" });
+      }
+      const sizeInBytes = Math.floor((fileData.length * 3) / 4);
+      if (sizeInBytes > 20 * 1024 * 1024) {
+        return res.status(400).json({ error: "Tệp quá lớn. Vui lòng chọn tệp nhỏ hơn 20MB." });
+      }
+      const content = await extractDocumentText(fileName, fileData, fileType);
+      if (!content) {
+        return res.status(400).json({ error: "Không thể trích xuất nội dung văn bản từ tệp này." });
+      }
+      return res.status(200).json({ filename: fileName, file_type: fileType, file_size: sizeInBytes, content });
+    }
+
+    if (pathname === "/api/documents" && method === "POST") {
+      const { fileName, fileData, unitId } = req.body || {};
+      if (!fileName || !fileData || typeof fileName !== "string" || typeof fileData !== "string") {
+        return res.status(400).json({ error: "Thiếu thông tin tệp tài liệu" });
+      }
+      const lower = fileName.toLowerCase();
+      const fileType: "pdf" | "md" | null = lower.endsWith(".pdf") ? "pdf" : lower.endsWith(".md") ? "md" : null;
+      if (!fileType) {
+        return res.status(400).json({ error: "Chỉ hỗ trợ định dạng tệp .pdf hoặc .md" });
+      }
+      const sizeInBytes = Math.floor((fileData.length * 3) / 4);
+      if (sizeInBytes > 20 * 1024 * 1024) {
+        return res.status(400).json({ error: "Tệp quá lớn. Vui lòng chọn tệp nhỏ hơn 20MB." });
+      }
+      const content = await extractDocumentText(fileName, fileData, fileType);
+      if (!content) {
+        return res.status(400).json({ error: "Tệp không có nội dung văn bản hợp lệ." });
+      }
+      const parsedUnitId = unitId !== undefined && unitId !== null && unitId !== "" ? Number(unitId) : null;
+      const result = await db.execute({
+        sql: `INSERT INTO documents (filename, file_type, file_size, unit_id, content) VALUES (?, ?, ?, ?, ?)`,
+        args: [fileName, fileType, sizeInBytes, Number.isFinite(parsedUnitId) ? parsedUnitId : null, content],
+      });
+      const insertedId = Number(result.lastInsertRowid);
+      const docRow = await db.execute({
+        sql: `SELECT id, filename, file_type, file_size, unit_id,
+                     LENGTH(content) as char_count,
+                     SUBSTR(content, 1, 240) as preview,
+                     created_at
+              FROM documents WHERE id = ?`,
+        args: [insertedId],
+      });
+      return res.status(201).json(docRow.rows[0]);
+    }
+
+    if (pathname.match(/^\/api\/documents\/(\d+)$/) && method === "DELETE") {
+      const id = pathname.split("/")[3];
+      await db.execute({ sql: "DELETE FROM documents WHERE id = ?", args: [id] });
+      return res.status(200).json({ success: true });
+    }
+
+    if (pathname === "/api/chat/stream" && method === "POST") {
+      const { message, trainingContext = "", knowledgeBase = "", unitName = "Đơn vị", unitId } = req.body || {};
+      if (!message || typeof message !== "string" || !message.trim()) {
+        return res.status(400).json({ error: "Thieu noi dung tin nhan" });
+      }
+      const apiKey = await getGeminiApiKey();
+      if (!apiKey) {
+        return res.status(500).json({ error: "GEMINI_API_KEY chưa được cấu hình trên máy chủ." });
+      }
+      let uploadedDocsText = "";
+      try {
+        const docsResult =
+          unitId !== undefined && unitId !== null && Number.isFinite(Number(unitId))
+            ? await db.execute({
+                sql: "SELECT filename, content FROM documents WHERE unit_id IS NULL OR unit_id = ? ORDER BY created_at DESC",
+                args: [Number(unitId)],
+              })
+            : await db.execute("SELECT filename, content FROM documents WHERE unit_id IS NULL ORDER BY created_at DESC");
+        if (docsResult.rows.length > 0) {
+          uploadedDocsText = docsResult.rows
+            .map((row: any) => `### Tài liệu: ${row.filename}\n${row.content}`)
+            .join("\n\n---\n\n");
+        }
+      } catch {}
+
+      const ai = createGeminiClient(apiKey);
+      const systemInstruction = buildChatSystemInstruction(
+        String(unitName || "Đơn vị"),
+        String(trainingContext || ""),
+        uploadedDocsText,
+        String(knowledgeBase || "")
+      );
+      const responseStream = await ai.models.generateContentStream({
+        model: "gemini-4-hydrogen",
+        contents: { parts: [{ text: message }] },
+        config: { systemInstruction },
+      });
+
+      res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      res.setHeader("Connection", "keep-alive");
+
+      try {
+        for await (const chunk of responseStream) {
+          if (chunk.text) {
+            res.write(`data: ${JSON.stringify({ text: chunk.text })}\n\n`);
+          }
+        }
+        res.write("data: [DONE]\n\n");
+        return res.end();
+      } catch (streamErr: any) {
+        res.write(`data: ${JSON.stringify({ error: streamErr?.message || "Loi ket noi Gemini API" })}\n\n`);
+        return res.end();
+      }
+    }
+
+    if (pathname === "/api/tts" && method === "POST") {
+      const { text } = req.body || {};
+      if (!text || typeof text !== "string" || !text.trim()) {
+        return res.status(400).json({ error: "Thieu noi dung van ban" });
+      }
+      const apiKey = await getGeminiApiKey();
+      if (!apiKey) {
+        return res.status(500).json({ error: "API key chua duoc cau hinh tren may chu" });
+      }
+      const ai = new GoogleGenAI({
+        apiKey,
+        apiVersion: "v1beta",
+        httpOptions: {
+          headers: {
+            "User-Agent": "aistudio-build",
+          },
+        },
+      });
+      const response = await ai.models.generateContent({
+        model: "gemini-3.8-flash-lite-tts",
+        contents: [
+          {
+            role: "user",
+            parts: [{ text }],
+          },
+        ],
+        config: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: "Kore" },
+            },
+          },
+        },
+      });
+      const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      if (!base64Audio) {
+        return res.status(500).json({ error: "Khong co du lieu am thanh tra ve" });
+      }
+      return res.status(200).json({ audioContent: base64Audio, mimeType: "audio/wav" });
+    }
+
     if (pathname === "/api/speech-to-text" && method === "POST") {
       const { audioData, mimeType } = req.body || {};
       if (!audioData) {
         return res.status(400).json({ error: "Thieu du lieu am thanh" });
       }
       try {
-        const { GoogleGenAI } = await import("@google/genai");
         const currentKey = await getGeminiApiKey();
-        const ai = new GoogleGenAI({ apiKey: currentKey });
+        if (!currentKey) {
+          return res.status(500).json({ error: "GEMINI_API_KEY chua duoc cau hinh tren may chu" });
+        }
+        const ai = createGeminiClient(currentKey);
         const result = await ai.models.generateContent({
-          model: "gemini-2.5-flash-preview-0514",
-          contents: [{
-            inlineData: {
-              mimeType: mimeType || "audio/webm",
-              data: audioData,
-            }
-          }],
-          config: {
-            systemInstruction: "Bạn là trợ lý nhận dạng giọng nói tiếng Việt. Nghe âm thanh và trả về chính xác nội dung lời nói bằng tiếng Việt, không thêm giải thích.",
-          }
+          model: "gemini-3.5-transcribe",
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: mimeType || "audio/webm",
+                  data: audioData,
+                },
+              },
+              {
+                text: "Nghe âm thanh và chép lại chính xác nội dung lời nói bằng tiếng Việt, không thêm giải thích.",
+              },
+            ],
+          },
         });
         const transcript = result.text?.trim() || "";
         return res.status(200).json({ transcript });
@@ -193,7 +484,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
     }
 
-    // Settings - Get API Key
+    // Settings - Get API Key (masked)
     if (pathname === "/api/settings/api-key" && method === "GET") {
       try {
         const key = await getGeminiApiKey();
@@ -201,16 +492,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return res.status(200).json({ hasKey: !!key, maskedKey: masked });
       } catch (e) {
         return res.status(500).json({ error: "Loi khi lay thong tin API key" });
-      }
-    }
-
-    // Settings - Get API Key Value (for client-side use)
-    if (pathname === "/api/settings/api-key-value" && method === "GET") {
-      try {
-        const key = await getGeminiApiKey();
-        return res.status(200).json({ apiKey: key });
-      } catch (e) {
-        return res.status(500).json({ error: "Loi khi lay API key" });
       }
     }
 
