@@ -1,5 +1,4 @@
 import express from "express";
-import { createServer as createViteServer } from "vite";
 import { createClient } from "@libsql/client";
 import { put, del } from "@vercel/blob";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
@@ -1237,8 +1236,14 @@ async function startServer() {
     }
   });
 
-  // Vite middleware for development
-  if (NODE_ENV !== "production") {
+  const distDir = path.join(process.cwd(), "dist");
+  const isProduction =
+    NODE_ENV === "production" ||
+    (process.env.npm_lifecycle_event === "start" && fs.existsSync(path.join(distDir, "index.html")));
+
+  // Vite middleware for development, static dist for production / Shared App
+  if (!isProduction) {
+    const { createServer: createViteServer } = await import("vite");
     const { default: viteConfigExport } = await import("./vite.config.ts");
     const userConfig =
       typeof viteConfigExport === "function"
@@ -1256,9 +1261,9 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(path.join(process.cwd(), "dist")));
+    app.use(express.static(distDir));
     app.get("*", (req, res) => {
-      res.sendFile(path.join(process.cwd(), "dist", "index.html"));
+      res.sendFile(path.join(distDir, "index.html"));
     });
   }
 

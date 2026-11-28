@@ -31,8 +31,10 @@ RUN npm ci --only=production
 # Copy built frontend from builder
 COPY --from=builder /app/dist ./dist
 
-# Copy server code
+# Copy server code and static data
 COPY server.ts ./
+COPY kbSearch.ts ./
+COPY public ./public
 
 # Create data directory for database
 RUN mkdir -p /app/data

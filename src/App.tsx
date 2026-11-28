@@ -98,8 +98,20 @@ const AdminLogin = ({ onLogin, onBack }: { onLogin: () => void; onBack: () => vo
       const res = await fetch('/api/admins/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
         body: JSON.stringify({ username: username.trim(), password }),
       });
+
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        if (res.status === 401 || res.status === 403 || res.redirected) {
+          setError('Phiên truy cập bị chặn xác thực. Nếu đang mở link dev (ais-dev), vui lòng dùng link chia sẻ (ais-pre) hoặc đăng nhập tài khoản Google trước.');
+        } else {
+          setError(`Máy chủ API chưa sẵn sàng (mã ${res.status}). Vui lòng tải lại trang và thử lại.`);
+        }
+        return;
+      }
+
       const data = await res.json();
       if (res.ok) {
         onLogin();
@@ -107,7 +119,7 @@ const AdminLogin = ({ onLogin, onBack }: { onLogin: () => void; onBack: () => vo
         setError(data.error || 'Tên đăng nhập hoặc mật khẩu không đúng');
       }
     } catch {
-      setError('Không thể kết nối tới máy chủ');
+      setError('Không thể kết nối tới máy chủ. Nếu bạn đang mở link xem trước (ais-dev) trên trình duyệt khác, hãy dùng link chia sẻ (ais-pre) hoặc đăng nhập Google trên trình duyệt đó.');
     } finally {
       setIsLoading(false);
     }
