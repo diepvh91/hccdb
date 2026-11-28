@@ -2,6 +2,11 @@
   "version": 2,
   "buildCommand": "npm install && npm run build",
   "outputDirectory": "dist",
+  "functions": {
+    "api/index.ts": {
+      "includeFiles": "public/data/knowledge_base.md"
+    }
+  },
   "rewrites": [
     {
       "source": "/api/(.*)",

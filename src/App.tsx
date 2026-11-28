@@ -60,6 +60,21 @@ const GEMINI_VOICES = [
 const getVoiceMeta = (voiceId?: string) =>
   GEMINI_VOICES.find(v => v.id === voiceId) || GEMINI_VOICES[0];
 
+const DEFAULT_UNIT: Unit = {
+  id: 1,
+  subdomain: 'test',
+  name: 'Đơn vị Mẫu',
+  title: 'Hệ thống Trợ lý ảo AI',
+  description: 'Mô tả đơn vị mẫu',
+  image_url: 'https://images.unsplash.com/photo-1573496359142-b8d87734a5a2?auto=format&fit=crop&q=80&w=1000',
+  video_url: 'https://assets.mixkit.co/videos/preview/mixkit-woman-smiling-at-the-camera-3132-large.mp4',
+  pdf_url: '',
+  training_text: 'Bạn là trợ lý ảo mẫu. Hãy trả lời thân thiện.',
+  voice_name: 'Kore',
+  is_deployed: 1,
+  created_at: '',
+};
+
 interface UploadedDocument {
   id: number;
   filename: string;
@@ -2493,19 +2508,25 @@ export default function App() {
   const fetchUnits = () => {
     setIsLoading(true);
     fetch('/api/units')
-      .then(res => res.json())
+      .then(async res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const ct = res.headers.get('content-type') || '';
+        if (!ct.includes('application/json')) throw new Error('Non-JSON response');
+        return res.json();
+      })
       .then(data => {
-        if (data && data.length > 0) {
+        if (Array.isArray(data) && data.length > 0) {
           // Prefer deployed units, otherwise take the first one
           const deployedUnit = data.find((u: Unit) => u.is_deployed === 1);
           setCurrentUnit(deployedUnit || data[0]);
         } else {
-          setCurrentUnit(null);
+          setCurrentUnit(DEFAULT_UNIT);
         }
         setIsLoading(false);
       })
       .catch(err => {
-        console.error("Fetch error:", err);
+        console.warn("Using default unit fallback:", err);
+        setCurrentUnit(DEFAULT_UNIT);
         setIsLoading(false);
       });
   };
