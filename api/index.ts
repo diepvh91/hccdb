@@ -3,8 +3,10 @@ import { createClient } from "@libsql/client";
 import { put, del } from "@vercel/blob";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import crypto from "crypto";
+import os from "os";
+import path from "path";
 import bcrypt from "bcryptjs";
-import { kbIndex, selectRelevantUploadedDocs } from "../kbSearch.ts";
+import { kbIndex, selectRelevantUploadedDocs } from "../kbSearch";
 
 async function getGeminiApiKey(): Promise<string> {
   try {
@@ -109,9 +111,12 @@ async function extractDocumentText(
   return (response.text || "").trim();
 }
 
-const db = createClient({
-  url: process.env.TURSO_DATABASE_URL || "file:local.db",
-  authToken: process.env.TURSO_AUTH_TOKEN,
+const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
+const tursoAuthToken = process.env.TURSO_AUTH_TOKEN?.trim();
+
+let db = createClient({
+  url: tursoUrl || `file:${path.join(os.tmpdir(), "local.db")}`,
+  authToken: tursoUrl ? tursoAuthToken : undefined,
 });
 
 const ALLOWED_VOICES = new Set(["Kore", "Zephyr", "Aoede", "Puck", "Charon", "Fenrir"]);
@@ -234,20 +239,31 @@ async function initDatabase() {
 
 let dbInitialized = false;
 async function ensureDb() {
-  if (!dbInitialized) {
+  if (dbInitialized) return;
+  try {
     await initDatabase();
     dbInitialized = true;
+    return;
+  } catch (err) {
+    console.warn("Primary DB failed in serverless handler, falling back to /tmp/local.db:", err);
   }
+  db = createClient({ url: `file:${path.join(os.tmpdir(), "local.db")}` });
+  await initDatabase();
+  dbInitialized = true;
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
-  await ensureDb();
-
   const method = req.method;
   const url = new URL(req.url || "", `https://${req.headers.host}`);
   const pathname = url.pathname;
 
   try {
+    if (pathname === "/api/health" && method === "GET") {
+      return res.status(200).json({ ok: true });
+    }
+
+    await ensureDb();
+
     if (pathname === "/api/units" && method === "GET") {
       const result = await db.execute("SELECT * FROM units ORDER BY created_at DESC");
       return res.status(200).json(result.rows);

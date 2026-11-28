@@ -104,10 +104,12 @@ const AdminLogin = ({ onLogin, onBack }: { onLogin: () => void; onBack: () => vo
 
       const contentType = res.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
+        const rawText = await res.text().catch(() => '');
+        const cleanSnippet = rawText.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
         if (res.status === 401 || res.status === 403 || res.redirected) {
           setError('Phiên truy cập bị chặn xác thực. Nếu đang mở link dev (ais-dev), vui lòng dùng link chia sẻ (ais-pre) hoặc đăng nhập tài khoản Google trước.');
         } else {
-          setError(`Máy chủ API chưa sẵn sàng (mã ${res.status}). Vui lòng tải lại trang và thử lại.`);
+          setError(`Máy chủ API gặp lỗi (mã ${res.status}${cleanSnippet ? `: ${cleanSnippet}` : ''}). Vui lòng tải lại trang và thử lại.`);
         }
         return;
       }

@@ -276,40 +276,47 @@ async function initDatabase() {
   }
 }
 
-async function startServer() {
+async function connectAndInitDatabase() {
   try {
     await initDatabase();
+    return;
   } catch (dbError) {
-    if (tursoUrl) {
-      console.error("Khong the ket noi TURSO_DATABASE_URL, chuyen sang co so du lieu cuc bo (file:local.db):", dbError);
-      db = createClient({ url: "file:local.db" });
-      await initDatabase();
-    } else {
-      throw dbError;
-    }
+    console.warn("Khong the ket noi DB mac dinh, thu file:local.db:", dbError);
   }
 
+  try {
+    db = createClient({ url: "file:local.db" });
+    await initDatabase();
+    return;
+  } catch (localErr) {
+    console.warn("Khong the mo file:local.db, chuyen sang thu muc tam:", localErr);
+  }
+
+  const tmpDbPath = path.join(os.tmpdir(), "local.db");
+  db = createClient({ url: `file:${tmpDbPath}` });
+  await initDatabase();
+}
+
+async function startServer() {
+  await connectAndInitDatabase();
+
   const app = express();
-  const UPLOADS_DIR = path.join(process.cwd(), "uploads");
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+  let UPLOADS_DIR = path.join(process.cwd(), "uploads");
+  try {
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+    fs.accessSync(UPLOADS_DIR, fs.constants.W_OK);
+  } catch {
+    UPLOADS_DIR = path.join(os.tmpdir(), "uploads");
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  }
 
   app.use(express.json({ limit: "200mb" }));
   app.use(express.urlencoded({ limit: "200mb", extended: true }));
   app.use("/uploads", express.static(UPLOADS_DIR));
 
-  // Error handler for body-parser
-  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
-    if (err.type === "entity.too.large") {
-      console.error("Loi: Tep tai len qua lon:", err.message);
-      return res.status(413).json({ error: "Tep tai len qua lon. Gioi han he thong la 200MB." });
-    }
-    next(err);
-  });
-
-  // Global error handler
-  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
-    console.error("Loi khong xac dinh:", err);
-    res.status(500).json({ error: "Co loi xay ra tren may chu. Vui long thu lai sau." });
+  app.get("/api/health", (_req, res) => {
+    res.json({ ok: true, mode: NODE_ENV });
   });
 
   // ========================
@@ -440,20 +447,20 @@ async function startServer() {
 
   // Login
   app.post("/api/admins/login", async (req, res) => {
-    const { username, password } = req.body;
-    if (!username || !password) {
-      return res.status(400).json({ error: "Thieu ten dang nhap hoac mat khau" });
-    }
     try {
+      const { username, password } = req.body || {};
+      if (!username || !password) {
+        return res.status(400).json({ error: "Thieu ten dang nhap hoac mat khau" });
+      }
       const result = await db.execute({
         sql: "SELECT * FROM admins WHERE username = ?",
-        args: [username],
+        args: [String(username).trim()],
       });
       if (result.rows.length === 0) {
         return res.status(401).json({ error: "Ten dang nhap hoac mat khau khong dung" });
       }
       const admin = result.rows[0] as any;
-      const valid = await bcrypt.compare(password, admin.password);
+      const valid = await bcrypt.compare(String(password), String(admin.password));
       if (!valid) {
         return res.status(401).json({ error: "Ten dang nhap hoac mat khau khong dung" });
       }
@@ -477,17 +484,17 @@ async function startServer() {
 
   // Create admin
   app.post("/api/admins", async (req, res) => {
-    const { username, password } = req.body;
-    if (!username || !password) {
-      return res.status(400).json({ error: "Thieu ten dang nhap hoac mat khau" });
-    }
     try {
-      const hashed = await bcrypt.hash(password, 10);
+      const { username, password } = req.body || {};
+      if (!username || !password) {
+        return res.status(400).json({ error: "Thieu ten dang nhap hoac mat khau" });
+      }
+      const hashed = await bcrypt.hash(String(password), 10);
       const result = await db.execute({
         sql: "INSERT INTO admins (username, password) VALUES (?, ?)",
-        args: [username, hashed],
+        args: [String(username).trim(), hashed],
       });
-      res.json({ id: Number(result.lastInsertRowid), username });
+      res.json({ id: Number(result.lastInsertRowid), username: String(username).trim() });
     } catch (e: any) {
       console.error("Create admin error:", e);
       if (e.message?.includes("UNIQUE constraint failed") || e.code === "SQLITE_CONSTRAINT") {
@@ -1233,6 +1240,27 @@ async function startServer() {
     } catch (error: any) {
       console.error("Upload error:", error?.message || error);
       res.status(500).json({ error: "Loi khi tai tep len" });
+    }
+  });
+
+  // Ensure unmatched /api/* routes always return JSON
+  app.all("/api/*", (_req, res) => {
+    res.status(404).json({ error: "API route not found" });
+  });
+
+  // Express error handlers (must be registered AFTER routes)
+  app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err?.type === "entity.too.large") {
+      console.error("Loi: Tep tai len qua lon:", err.message);
+      return res.status(413).json({ error: "Tep tai len qua lon. Gioi han he thong la 200MB." });
+    }
+    next(err);
+  });
+
+  app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error("Loi khong xac dinh:", err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: "Co loi xay ra tren may chu. Vui long thu lai sau." });
     }
   });
 
