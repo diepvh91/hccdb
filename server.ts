@@ -3,6 +3,7 @@ import { createServer as createViteServer } from "vite";
 import { createClient } from "@libsql/client";
 import { put, del } from "@vercel/blob";
 import path from "path";
+import os from "os";
 import dotenv from "dotenv";
 import bcrypt from "bcryptjs";
 
@@ -23,15 +24,18 @@ async function getGeminiApiKey(): Promise<string> {
   return ENV_GEMINI_API_KEY;
 }
 
-const PORT = parseInt(process.env.PORT || "3000", 10);
+const PORT = 3000;
 const NODE_ENV = process.env.NODE_ENV || "development";
 
 console.log(`Khoi dong server: ${NODE_ENV} mode, Port ${PORT}`);
 
 // Turso (libSQL) database client
-const db = createClient({
-  url: process.env.TURSO_DATABASE_URL || "file:local.db",
-  authToken: process.env.TURSO_AUTH_TOKEN,
+const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
+const tursoAuthToken = process.env.TURSO_AUTH_TOKEN?.trim();
+
+let db = createClient({
+  url: tursoUrl || "file:local.db",
+  authToken: tursoUrl ? tursoAuthToken : undefined,
 });
 
 // Initialize database schema
@@ -104,7 +108,17 @@ async function initDatabase() {
 }
 
 async function startServer() {
-  await initDatabase();
+  try {
+    await initDatabase();
+  } catch (dbError) {
+    if (tursoUrl) {
+      console.error("Khong the ket noi TURSO_DATABASE_URL, chuyen sang co so du lieu cuc bo (file:local.db):", dbError);
+      db = createClient({ url: "file:local.db" });
+      await initDatabase();
+    } else {
+      throw dbError;
+    }
+  }
 
   const app = express();
 
@@ -462,8 +476,19 @@ async function startServer() {
 
   // Vite middleware for development
   if (NODE_ENV !== "production") {
+    const { default: viteConfigExport } = await import("./vite.config.ts");
+    const userConfig =
+      typeof viteConfigExport === "function"
+        ? await viteConfigExport({ mode: NODE_ENV, command: "serve", isSsrBuild: false, isPreview: false })
+        : viteConfigExport;
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      ...userConfig,
+      configFile: false,
+      cacheDir: path.join(os.tmpdir(), "vite-cache"),
+      server: {
+        ...(userConfig?.server || {}),
+        middlewareMode: true,
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);
