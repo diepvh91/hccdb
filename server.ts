@@ -150,6 +150,18 @@ function normalizeGreetingMessage(val: unknown): string {
   return val.trim().slice(0, 1000);
 }
 
+function normalizeAutoClearChatEnabled(val: unknown): number {
+  if (val === undefined || val === null) return 0;
+  if (typeof val === "boolean") return val ? 1 : 0;
+  return Number(val) ? 1 : 0;
+}
+
+function normalizeAutoClearChatSeconds(val: unknown): number {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) return 60;
+  return Math.min(3600, Math.max(5, Math.round(num)));
+}
+
 const TTS_MODELS = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"] as const;
 const ttsMemoryCache = new Map<string, string>();
 const ttsModelCooldownUntil = new Map<string, number>();
@@ -206,6 +218,8 @@ async function initDatabase() {
       is_deployed INTEGER DEFAULT 0,
       camera_greeting_enabled INTEGER DEFAULT 1,
       greeting_message TEXT DEFAULT '',
+      auto_clear_chat_enabled INTEGER DEFAULT 0,
+      auto_clear_chat_seconds INTEGER DEFAULT 60,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )
   `);
@@ -223,6 +237,16 @@ async function initDatabase() {
   }
   try {
     await db.execute("ALTER TABLE units ADD COLUMN greeting_message TEXT DEFAULT ''");
+  } catch {
+    // Column already exists
+  }
+  try {
+    await db.execute("ALTER TABLE units ADD COLUMN auto_clear_chat_enabled INTEGER DEFAULT 0");
+  } catch {
+    // Column already exists
+  }
+  try {
+    await db.execute("ALTER TABLE units ADD COLUMN auto_clear_chat_seconds INTEGER DEFAULT 60");
   } catch {
     // Column already exists
   }
@@ -374,20 +398,38 @@ async function startServer() {
   });
 
   app.post("/api/units", async (req, res) => {
-    const { subdomain, name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed, camera_greeting_enabled, greeting_message } = req.body;
+    const {
+      subdomain,
+      name,
+      title,
+      description,
+      image_url,
+      video_url,
+      pdf_url,
+      training_text,
+      voice_name,
+      is_deployed,
+      camera_greeting_enabled,
+      greeting_message,
+      auto_clear_chat_enabled,
+      auto_clear_chat_seconds,
+    } = req.body;
     const selectedVoice = normalizeVoiceName(voice_name);
     const cameraGreetingEnabled = normalizeCameraGreetingEnabled(camera_greeting_enabled);
     const greetingMessage = normalizeGreetingMessage(greeting_message);
+    const autoClearChatEnabled = normalizeAutoClearChatEnabled(auto_clear_chat_enabled);
+    const autoClearChatSeconds = normalizeAutoClearChatSeconds(auto_clear_chat_seconds);
     console.log("--- CREATE UNIT REQUEST ---");
     console.log(`Subdomain: ${subdomain}`);
     console.log(`Name: ${name}`);
     console.log(`Voice: ${selectedVoice}`);
     console.log(`Camera Greeting: ${cameraGreetingEnabled}`);
+    console.log(`Auto Clear Chat: ${autoClearChatEnabled} (${autoClearChatSeconds}s)`);
     console.log(`Training Text Length: ${(training_text || "").length}`);
 
     try {
       const result = await db.execute({
-        sql: `INSERT INTO units (subdomain, name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed, camera_greeting_enabled, greeting_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        sql: `INSERT INTO units (subdomain, name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed, camera_greeting_enabled, greeting_message, auto_clear_chat_enabled, auto_clear_chat_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         args: [
           subdomain || "",
           name || "",
@@ -401,6 +443,8 @@ async function startServer() {
           is_deployed ? 1 : 0,
           cameraGreetingEnabled,
           greetingMessage,
+          autoClearChatEnabled,
+          autoClearChatSeconds,
         ],
       });
       console.log(`Unit created successfully with ID: ${result.lastInsertRowid}`);
@@ -415,21 +459,53 @@ async function startServer() {
   });
 
   app.put("/api/units/:id", async (req, res) => {
-    const { name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed, camera_greeting_enabled, greeting_message } = req.body;
+    const {
+      name,
+      title,
+      description,
+      image_url,
+      video_url,
+      pdf_url,
+      training_text,
+      voice_name,
+      is_deployed,
+      camera_greeting_enabled,
+      greeting_message,
+      auto_clear_chat_enabled,
+      auto_clear_chat_seconds,
+    } = req.body;
     const selectedVoice = normalizeVoiceName(voice_name);
     const cameraGreetingEnabled = normalizeCameraGreetingEnabled(camera_greeting_enabled);
     const greetingMessage = normalizeGreetingMessage(greeting_message);
+    const autoClearChatEnabled = normalizeAutoClearChatEnabled(auto_clear_chat_enabled);
+    const autoClearChatSeconds = normalizeAutoClearChatSeconds(auto_clear_chat_seconds);
     console.log("--- UPDATE UNIT REQUEST ---");
     console.log(`ID: ${req.params.id}`);
     console.log(`Name: ${name}`);
     console.log(`Voice: ${selectedVoice}`);
     console.log(`Camera Greeting: ${cameraGreetingEnabled}`);
+    console.log(`Auto Clear Chat: ${autoClearChatEnabled} (${autoClearChatSeconds}s)`);
     console.log(`Training Text Length: ${training_text?.length || 0}`);
 
     try {
       await db.execute({
-        sql: `UPDATE units SET name = ?, title = ?, description = ?, image_url = ?, video_url = ?, pdf_url = ?, training_text = ?, voice_name = ?, is_deployed = ?, camera_greeting_enabled = ?, greeting_message = ? WHERE id = ?`,
-        args: [name || "", title || "", description || "", image_url || "", video_url || "", pdf_url || "", training_text || "", selectedVoice, is_deployed ? 1 : 0, cameraGreetingEnabled, greetingMessage, req.params.id],
+        sql: `UPDATE units SET name = ?, title = ?, description = ?, image_url = ?, video_url = ?, pdf_url = ?, training_text = ?, voice_name = ?, is_deployed = ?, camera_greeting_enabled = ?, greeting_message = ?, auto_clear_chat_enabled = ?, auto_clear_chat_seconds = ? WHERE id = ?`,
+        args: [
+          name || "",
+          title || "",
+          description || "",
+          image_url || "",
+          video_url || "",
+          pdf_url || "",
+          training_text || "",
+          selectedVoice,
+          is_deployed ? 1 : 0,
+          cameraGreetingEnabled,
+          greetingMessage,
+          autoClearChatEnabled,
+          autoClearChatSeconds,
+          req.params.id,
+        ],
       });
       res.json({ success: true });
     } catch (e) {

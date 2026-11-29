@@ -282,6 +282,8 @@ function createMemoryFallbackDb(defaultAdminHash: string): DbLike {
         is_deployed: 1,
         camera_greeting_enabled: 1,
         greeting_message: "",
+        auto_clear_chat_enabled: 0,
+        auto_clear_chat_seconds: 60,
         created_at: nowStr(),
       },
     ] as Array<Record<string, any>>,
@@ -341,12 +343,14 @@ function createMemoryFallbackDb(defaultAdminHash: string): DbLike {
           is_deployed: Number(args[9] || 0),
           camera_greeting_enabled: args[10] === undefined ? 1 : Number(args[10]) ? 1 : 0,
           greeting_message: String(args[11] || ""),
+          auto_clear_chat_enabled: args[12] === undefined ? 0 : Number(args[12]) ? 1 : 0,
+          auto_clear_chat_seconds: args[13] === undefined ? 60 : Number(args[13]) || 60,
           created_at: nowStr(),
         });
         return { rows: [], lastInsertRowid: id };
       }
       if (upper.startsWith("UPDATE UNITS")) {
-        const targetId = String(args[11]);
+        const targetId = String(args[13]);
         const unit = state.units.find((u) => String(u.id) === targetId);
         if (unit) {
           unit.name = String(args[0] || "");
@@ -360,6 +364,8 @@ function createMemoryFallbackDb(defaultAdminHash: string): DbLike {
           unit.is_deployed = Number(args[8] || 0);
           unit.camera_greeting_enabled = args[9] === undefined ? 1 : Number(args[9]) ? 1 : 0;
           unit.greeting_message = String(args[10] || "");
+          unit.auto_clear_chat_enabled = args[11] === undefined ? 0 : Number(args[11]) ? 1 : 0;
+          unit.auto_clear_chat_seconds = args[12] === undefined ? 60 : Number(args[12]) || 60;
         }
         return { rows: [] };
       }
@@ -504,6 +510,8 @@ async function initDatabaseSchema(client: DbLike) {
       is_deployed INTEGER DEFAULT 0,
       camera_greeting_enabled INTEGER DEFAULT 1,
       greeting_message TEXT DEFAULT '',
+      auto_clear_chat_enabled INTEGER DEFAULT 0,
+      auto_clear_chat_seconds INTEGER DEFAULT 60,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )
   `);
@@ -516,6 +524,12 @@ async function initDatabaseSchema(client: DbLike) {
   } catch {}
   try {
     await client.execute("ALTER TABLE units ADD COLUMN greeting_message TEXT DEFAULT ''");
+  } catch {}
+  try {
+    await client.execute("ALTER TABLE units ADD COLUMN auto_clear_chat_enabled INTEGER DEFAULT 0");
+  } catch {}
+  try {
+    await client.execute("ALTER TABLE units ADD COLUMN auto_clear_chat_seconds INTEGER DEFAULT 60");
   } catch {}
 
   await client.execute(`
@@ -651,6 +665,18 @@ function normalizeCameraGreetingEnabled(val: unknown): number {
 function normalizeGreetingMessage(val: unknown): string {
   if (typeof val !== "string") return "";
   return val.trim().slice(0, 1000);
+}
+
+function normalizeAutoClearChatEnabled(val: unknown): number {
+  if (val === undefined || val === null) return 0;
+  if (typeof val === "boolean") return val ? 1 : 0;
+  return Number(val) ? 1 : 0;
+}
+
+function normalizeAutoClearChatSeconds(val: unknown): number {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) return 60;
+  return Math.min(3600, Math.max(5, Math.round(num)));
 }
 
 const TTS_MODELS = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"] as const;
@@ -821,26 +847,89 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     if (pathname === "/api/units" && method === "POST") {
-      const { subdomain, name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed, camera_greeting_enabled, greeting_message } = req.body || {};
+      const {
+        subdomain,
+        name,
+        title,
+        description,
+        image_url,
+        video_url,
+        pdf_url,
+        training_text,
+        voice_name,
+        is_deployed,
+        camera_greeting_enabled,
+        greeting_message,
+        auto_clear_chat_enabled,
+        auto_clear_chat_seconds,
+      } = req.body || {};
       const selectedVoice = normalizeVoiceName(voice_name);
       const cameraGreetingEnabled = normalizeCameraGreetingEnabled(camera_greeting_enabled);
       const greetingMessage = normalizeGreetingMessage(greeting_message);
+      const autoClearChatEnabled = normalizeAutoClearChatEnabled(auto_clear_chat_enabled);
+      const autoClearChatSeconds = normalizeAutoClearChatSeconds(auto_clear_chat_seconds);
       const result = await dbClient.execute({
-        sql: `INSERT INTO units (subdomain, name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed, camera_greeting_enabled, greeting_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        args: [subdomain || "", name || "", title || "", description || "", image_url || "", video_url || "", pdf_url || "", training_text || "", selectedVoice, is_deployed ? 1 : 0, cameraGreetingEnabled, greetingMessage],
+        sql: `INSERT INTO units (subdomain, name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed, camera_greeting_enabled, greeting_message, auto_clear_chat_enabled, auto_clear_chat_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        args: [
+          subdomain || "",
+          name || "",
+          title || "",
+          description || "",
+          image_url || "",
+          video_url || "",
+          pdf_url || "",
+          training_text || "",
+          selectedVoice,
+          is_deployed ? 1 : 0,
+          cameraGreetingEnabled,
+          greetingMessage,
+          autoClearChatEnabled,
+          autoClearChatSeconds,
+        ],
       });
       return res.status(201).json({ id: Number(result.lastInsertRowid) });
     }
 
     if (pathname.match(/^\/api\/units\/(\d+)$/) && method === "PUT") {
       const id = pathname.split("/")[3];
-      const { name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed, camera_greeting_enabled, greeting_message } = req.body || {};
+      const {
+        name,
+        title,
+        description,
+        image_url,
+        video_url,
+        pdf_url,
+        training_text,
+        voice_name,
+        is_deployed,
+        camera_greeting_enabled,
+        greeting_message,
+        auto_clear_chat_enabled,
+        auto_clear_chat_seconds,
+      } = req.body || {};
       const selectedVoice = normalizeVoiceName(voice_name);
       const cameraGreetingEnabled = normalizeCameraGreetingEnabled(camera_greeting_enabled);
       const greetingMessage = normalizeGreetingMessage(greeting_message);
+      const autoClearChatEnabled = normalizeAutoClearChatEnabled(auto_clear_chat_enabled);
+      const autoClearChatSeconds = normalizeAutoClearChatSeconds(auto_clear_chat_seconds);
       await dbClient.execute({
-        sql: `UPDATE units SET name = ?, title = ?, description = ?, image_url = ?, video_url = ?, pdf_url = ?, training_text = ?, voice_name = ?, is_deployed = ?, camera_greeting_enabled = ?, greeting_message = ? WHERE id = ?`,
-        args: [name || "", title || "", description || "", image_url || "", video_url || "", pdf_url || "", training_text || "", selectedVoice, is_deployed ? 1 : 0, cameraGreetingEnabled, greetingMessage, id],
+        sql: `UPDATE units SET name = ?, title = ?, description = ?, image_url = ?, video_url = ?, pdf_url = ?, training_text = ?, voice_name = ?, is_deployed = ?, camera_greeting_enabled = ?, greeting_message = ?, auto_clear_chat_enabled = ?, auto_clear_chat_seconds = ? WHERE id = ?`,
+        args: [
+          name || "",
+          title || "",
+          description || "",
+          image_url || "",
+          video_url || "",
+          pdf_url || "",
+          training_text || "",
+          selectedVoice,
+          is_deployed ? 1 : 0,
+          cameraGreetingEnabled,
+          greetingMessage,
+          autoClearChatEnabled,
+          autoClearChatSeconds,
+          id,
+        ],
       });
       return res.status(200).json({ success: true });
     }

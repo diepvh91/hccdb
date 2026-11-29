@@ -29,7 +29,8 @@ import {
   Eye,
   X,
   Camera,
-  CameraOff
+  CameraOff,
+  Clock
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { getChatResponse, getChatResponseStream, generateSpeech, generateSpeechDetailed, streamSpeechAudio, clearApiKeyCache } from './services/gemini';
@@ -49,6 +50,8 @@ interface Unit {
   is_deployed: number;
   camera_greeting_enabled?: number;
   greeting_message?: string;
+  auto_clear_chat_enabled?: number;
+  auto_clear_chat_seconds?: number;
   created_at: string;
 }
 
@@ -62,6 +65,15 @@ const isCameraGreetingEnabled = (unit?: Partial<Unit> | null) =>
 
 const getUnitGreetingMessage = (unit?: Partial<Unit> | null) =>
   unit?.greeting_message?.trim() || DEFAULT_GREETING_MESSAGE;
+
+const isAutoClearChatEnabled = (unit?: Partial<Unit> | null) =>
+  Boolean(Number(unit?.auto_clear_chat_enabled || 0));
+
+const getAutoClearChatSeconds = (unit?: Partial<Unit> | null) => {
+  const n = Number(unit?.auto_clear_chat_seconds);
+  if (!Number.isFinite(n) || n <= 0) return 60;
+  return Math.min(3600, Math.max(5, Math.round(n)));
+};
 
 const GEMINI_VOICES = [
   { id: 'Kore', label: 'Kore', gender: 'Nữ', description: 'Rõ ràng, dứt khoát, chuyên nghiệp' },
@@ -89,6 +101,8 @@ const DEFAULT_UNIT: Unit = {
   is_deployed: 1,
   camera_greeting_enabled: 1,
   greeting_message: '',
+  auto_clear_chat_enabled: 0,
+  auto_clear_chat_seconds: 60,
   created_at: '',
 };
 
@@ -1071,7 +1085,7 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
                 />
               </div>
               <button 
-                onClick={() => { stopVoicePreview(); setVoicePreviewError(null); setUploadError(null); setUnitDocMsg(null); setEditingUnit({ voice_name: 'Kore', camera_greeting_enabled: 1, greeting_message: '' }); setIsModalOpen(true); }}
+                onClick={() => { stopVoicePreview(); setVoicePreviewError(null); setUploadError(null); setUnitDocMsg(null); setEditingUnit({ voice_name: 'Kore', camera_greeting_enabled: 1, greeting_message: '', auto_clear_chat_enabled: 0, auto_clear_chat_seconds: 60 }); setIsModalOpen(true); }}
                 className="px-4 py-2 bg-blue-600 text-white hover:bg-blue-700 rounded-lg flex items-center gap-2 transition-colors font-medium"
               >
                 <Plus size={18} /> Thêm đơn vị mới
@@ -1140,7 +1154,7 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
                     <td className="px-6 py-4">
                       <div className="flex gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
                         <button 
-                          onClick={() => { stopVoicePreview(); setVoicePreviewError(null); setUploadError(null); setUnitDocMsg(null); setEditingUnit({ ...unit, voice_name: unit.voice_name || 'Kore', camera_greeting_enabled: isCameraGreetingEnabled(unit) ? 1 : 0, greeting_message: unit.greeting_message || '' }); setIsModalOpen(true); }}
+                          onClick={() => { stopVoicePreview(); setVoicePreviewError(null); setUploadError(null); setUnitDocMsg(null); setEditingUnit({ ...unit, voice_name: unit.voice_name || 'Kore', camera_greeting_enabled: isCameraGreetingEnabled(unit) ? 1 : 0, greeting_message: unit.greeting_message || '', auto_clear_chat_enabled: isAutoClearChatEnabled(unit) ? 1 : 0, auto_clear_chat_seconds: getAutoClearChatSeconds(unit) }); setIsModalOpen(true); }}
                           className="p-2 text-slate-600 hover:bg-slate-200 rounded-lg transition-colors"
                         >
                           <Edit2 size={16} />
@@ -1323,6 +1337,101 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
                   <p className="text-xs text-slate-500">
                     Để trống để sử dụng lời chào mặc định. {!isCameraGreetingEnabled(editingUnit) && 'Hiện chế độ chào qua camera đang tắt — lời chào này sẽ áp dụng khi bạn bật lại.'}
                   </p>
+                </div>
+
+                <div className={`space-y-3 p-4 rounded-xl border transition-colors ${
+                  isAutoClearChatEnabled(editingUnit)
+                    ? 'border-blue-200 bg-blue-50/30'
+                    : 'border-slate-200 bg-slate-50/50'
+                }`}>
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <label className="text-sm font-semibold text-slate-700 flex items-center gap-1.5">
+                        <Clock size={15} className={isAutoClearChatEnabled(editingUnit) ? 'text-blue-600' : 'text-slate-400'} />
+                        Tự động xóa lịch sử trò chuyện
+                      </label>
+                      <p className="text-xs text-slate-500">
+                        Tự động làm mới khung chat sau khi kết thúc cuộc trò chuyện hoặc không phát hiện người trên camera.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={isAutoClearChatEnabled(editingUnit)}
+                      onClick={() =>
+                        setEditingUnit(prev => ({
+                          ...prev,
+                          auto_clear_chat_enabled: isAutoClearChatEnabled(prev) ? 0 : 1,
+                          auto_clear_chat_seconds: getAutoClearChatSeconds(prev),
+                        }))
+                      }
+                      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500/30 ${
+                        isAutoClearChatEnabled(editingUnit) ? 'bg-blue-600' : 'bg-slate-300'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                          isAutoClearChatEnabled(editingUnit) ? 'translate-x-6' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {isAutoClearChatEnabled(editingUnit) && (
+                    <div className="pt-2 border-t border-blue-100/80 space-y-2.5">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <label className="text-xs font-semibold text-slate-700">
+                          Thời gian chờ tự động xóa (giây):
+                        </label>
+                        <input
+                          type="number"
+                          min={5}
+                          max={3600}
+                          value={editingUnit?.auto_clear_chat_seconds ?? 60}
+                          onChange={e =>
+                            setEditingUnit(prev => ({
+                              ...prev,
+                              auto_clear_chat_seconds: Math.max(5, Math.min(3600, Number(e.target.value) || 5)),
+                            }))
+                          }
+                          className="w-24 px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-sm font-semibold text-slate-800 focus:ring-2 focus:ring-blue-500/20 outline-none"
+                        />
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {[
+                            { label: '15 giây', value: 15 },
+                            { label: '30 giây', value: 30 },
+                            { label: '1 phút', value: 60 },
+                            { label: '2 phút', value: 120 },
+                            { label: '5 phút', value: 300 },
+                          ].map(preset => {
+                            const active = getAutoClearChatSeconds(editingUnit) === preset.value;
+                            return (
+                              <button
+                                key={preset.value}
+                                type="button"
+                                onClick={() =>
+                                  setEditingUnit(prev => ({
+                                    ...prev,
+                                    auto_clear_chat_seconds: preset.value,
+                                  }))
+                                }
+                                className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors border ${
+                                  active
+                                    ? 'bg-blue-600 text-white border-blue-600'
+                                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      <p className="text-xs text-slate-500">
+                        Khung chat sẽ tự động xóa sau {getAutoClearChatSeconds(editingUnit)} giây kể từ khi kết thúc cuộc trò chuyện hoặc không phát hiện người trước camera (không xóa khi đang nhập, nghe hoặc AI đang trả lời).
+                      </p>
+                    </div>
+                  )}
                 </div>
 
                 <div className="space-y-2">
@@ -1700,7 +1809,27 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
   );
 };
 
-const ChatInterface = ({ unit, isSpeaking, setIsSpeaking, onAdminClick, greetFnRef, recordActivityRef }: { unit: Unit, isSpeaking: boolean, setIsSpeaking: (s: boolean) => void, onAdminClick: () => void, greetFnRef: React.MutableRefObject<() => Promise<void>>, recordActivityRef: React.MutableRefObject<() => void> }) => {
+const ChatInterface = ({
+  unit,
+  isSpeaking,
+  setIsSpeaking,
+  onAdminClick,
+  greetFnRef,
+  recordActivityRef,
+  clearChatFnRef,
+  isChatBusyRef,
+  hasMessagesRef,
+}: {
+  unit: Unit;
+  isSpeaking: boolean;
+  setIsSpeaking: (s: boolean) => void;
+  onAdminClick: () => void;
+  greetFnRef: React.MutableRefObject<() => Promise<void>>;
+  recordActivityRef: React.MutableRefObject<() => void>;
+  clearChatFnRef: React.MutableRefObject<() => void>;
+  isChatBusyRef: React.MutableRefObject<() => boolean>;
+  hasMessagesRef: React.MutableRefObject<() => boolean>;
+}) => {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [isAiThinking, setIsAiThinking] = useState(false);
@@ -1740,10 +1869,25 @@ const ChatInterface = ({ unit, isSpeaking, setIsSpeaking, onAdminClick, greetFnR
     }
   };
 
-  // Wire up greeting function
+  // Wire up greeting, busy status, and clear-chat refs
   useEffect(() => {
     greetFnRef.current = playGreeting;
   }, [playGreeting, greetFnRef]);
+
+  useEffect(() => {
+    isChatBusyRef.current = () => isListening || isAiThinking || input.trim().length > 0;
+  }, [isListening, isAiThinking, input, isChatBusyRef]);
+
+  useEffect(() => {
+    hasMessagesRef.current = () => messages.length > 0;
+  }, [messages.length, hasMessagesRef]);
+
+  // Refresh activity timestamp when AI finishes thinking or mic stops listening
+  useEffect(() => {
+    if (!isAiThinking && !isListening && messages.length > 0) {
+      recordActivityRef.current();
+    }
+  }, [isAiThinking, isListening]);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const speechQueueRef = useRef<string[]>([]);
   const isProcessingQueueRef = useRef(false);
@@ -2363,6 +2507,14 @@ const ChatInterface = ({ unit, isSpeaking, setIsSpeaking, onAdminClick, greetFnR
     }
   };
 
+  useEffect(() => {
+    clearChatFnRef.current = () => {
+      stopSpeaking();
+      setMessages([]);
+      setInput('');
+    };
+  });
+
   return (
     <div className="flex flex-col h-full bg-white rounded-2xl shadow-xl border border-slate-100 overflow-hidden">
       <div className="p-4 border-b border-slate-50 bg-slate-50/50" />
@@ -2429,7 +2581,10 @@ const ChatInterface = ({ unit, isSpeaking, setIsSpeaking, onAdminClick, greetFnR
           <input 
             type="text"
             value={input}
-            onChange={e => setInput(e.target.value)}
+            onChange={e => {
+              setInput(e.target.value);
+              recordActivityRef.current();
+            }}
             onKeyPress={e => e.key === 'Enter' && handleSend()}
             placeholder="Nhập câu hỏi hoặc nhấn micro để nói..."
             className="w-full pl-6 pr-14 py-4 bg-white border border-slate-200 rounded-xl focus:ring-4 focus:ring-blue-500/10 outline-none shadow-sm transition-all"
@@ -2476,10 +2631,13 @@ const ChatInterface = ({ unit, isSpeaking, setIsSpeaking, onAdminClick, greetFnR
 const useVisitorPresenceDetection = (
   videoRef: React.RefObject<HTMLVideoElement | null>,
   onVisitorArrived: () => void,
-  isInteractingRef: React.RefObject<() => boolean>
+  isInteractingRef: React.RefObject<() => boolean>,
+  onPresenceChange?: (isPresent: boolean, absentSince: number) => void
 ) => {
   const onVisitorArrivedRef = useRef(onVisitorArrived);
   onVisitorArrivedRef.current = onVisitorArrived;
+  const onPresenceChangeRef = useRef(onPresenceChange);
+  onPresenceChangeRef.current = onPresenceChange;
 
   useEffect(() => {
     let animationId = 0;
@@ -2597,6 +2755,7 @@ const useVisitorPresenceDetection = (
             arrivalStreak = 0;
             emptySince = 0;
             departedStillSince = 0;
+            onPresenceChangeRef.current?.(true, 0);
           } else if (motionRatio < 0.025 && fgRatio < 0.12) {
             // Calm empty scene: slowly adapt background to lighting changes
             for (let p = 0; p < PIXELS; p++) {
@@ -2617,6 +2776,7 @@ const useVisitorPresenceDetection = (
               arrivalStreak = 0;
               emptySince = 0;
               departedStillSince = 0;
+              onPresenceChangeRef.current?.(true, 0);
               onVisitorArrivedRef.current();
             }
           } else {
@@ -2635,11 +2795,13 @@ const useVisitorPresenceDetection = (
             if (fgRatio < 0.07) {
               if (emptySince === 0) emptySince = now;
               if (now - emptySince >= ABSENCE_CONFIRM_MS) {
+                const leftAt = emptySince;
                 presenceState = 'IDLE';
                 emptySince = 0;
                 departedStillSince = 0;
                 bgGray.set(currGray);
                 bgMean = currMean;
+                onPresenceChangeRef.current?.(false, leftAt);
               }
             } else {
               // Person is still sitting/standing right in front of the camera (even if motionless)
@@ -2651,11 +2813,13 @@ const useVisitorPresenceDetection = (
             if (fgRatio > 0.14) {
               if (departedStillSince === 0) departedStillSince = now;
               if (now - departedStillSince >= ABSENCE_CONFIRM_MS) {
+                const leftAt = departedStillSince;
                 presenceState = 'IDLE';
                 departedStillSince = 0;
                 emptySince = 0;
                 bgGray.set(currGray);
                 bgMean = currMean;
+                onPresenceChangeRef.current?.(false, leftAt);
               }
             } else {
               departedStillSince = 0;
@@ -2674,6 +2838,7 @@ const useVisitorPresenceDetection = (
             departedStillSince = 0;
             bgGray.set(currGray);
             bgMean = currMean;
+            onPresenceChangeRef.current?.(false, now);
           }
         }
       } catch {
@@ -2692,9 +2857,11 @@ const useVisitorPresenceDetection = (
 const UserWebcam = ({
   onVisitorArrived,
   isInteractingRef,
+  onPresenceChange,
 }: {
   onVisitorArrived: () => void;
   isInteractingRef: React.RefObject<() => boolean>;
+  onPresenceChange?: (isPresent: boolean, absentSince: number) => void;
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
 
@@ -2751,7 +2918,7 @@ const UserWebcam = ({
     };
   }, []);
 
-  useVisitorPresenceDetection(videoRef, onVisitorArrived, isInteractingRef);
+  useVisitorPresenceDetection(videoRef, onVisitorArrived, isInteractingRef, onPresenceChange);
 
   return (
     <div className="absolute top-4 right-4 w-20 h-20 md:w-28 md:h-28 rounded-full overflow-hidden shadow-2xl border-4 border-white/50 z-10">
@@ -2775,16 +2942,22 @@ export default function App() {
   const [isLoading, setIsLoading] = useState(true);
   const [isSpeaking, setIsSpeaking] = useState(false);
 
-  // Synchronous interaction & greeting guards (prevents duplicate greetings per visitor)
+  // Synchronous interaction, presence & greeting guards
   const isSpeakingRef = useRef(false);
   const isGreetingRef = useRef(false);
   const lastInteractionAtRef = useRef<number>(0);
+  const visitorPresentRef = useRef<boolean>(false);
+  const visitorAbsentSinceRef = useRef<number>(0);
   const greetFnRef = useRef<() => Promise<void>>(async () => {});
   const recordActivityRef = useRef<() => void>(() => {});
+  const clearChatFnRef = useRef<() => void>(() => {});
+  const isChatBusyRef = useRef<() => boolean>(() => false);
+  const hasMessagesRef = useRef<() => boolean>(() => false);
 
   useEffect(() => {
+    const wasSpeaking = isSpeakingRef.current;
     isSpeakingRef.current = isSpeaking;
-    if (isSpeaking) {
+    if (isSpeaking || wasSpeaking) {
       lastInteractionAtRef.current = Date.now();
     }
   }, [isSpeaking]);
@@ -2801,17 +2974,28 @@ export default function App() {
   isInteractingRef.current = () =>
     isSpeakingRef.current ||
     isGreetingRef.current ||
+    isChatBusyRef.current() ||
     (lastInteractionAtRef.current > 0 && Date.now() - lastInteractionAtRef.current < 20000);
 
   const cameraGreetingEnabled = isCameraGreetingEnabled(currentUnit);
   const cameraGreetingEnabledRef = useRef(cameraGreetingEnabled);
   cameraGreetingEnabledRef.current = cameraGreetingEnabled;
 
+  const autoClearChatEnabled = isAutoClearChatEnabled(currentUnit);
+  const autoClearChatSeconds = getAutoClearChatSeconds(currentUnit);
+
+  const handlePresenceChange = (isPresent: boolean, absentSince: number) => {
+    visitorPresentRef.current = isPresent;
+    visitorAbsentSinceRef.current = isPresent ? 0 : absentSince || Date.now();
+  };
+
   // Triggered strictly ONCE per visitor arrival; will not repeat while the same person stays/tilts/leans
   const handleVisitorArrived = () => {
     if (!cameraGreetingEnabledRef.current) return;
     if (isGreetingRef.current || isSpeakingRef.current) return;
     isGreetingRef.current = true;
+    visitorPresentRef.current = true;
+    visitorAbsentSinceRef.current = 0;
     lastInteractionAtRef.current = Date.now();
     Promise.resolve(greetFnRef.current())
       .catch(() => {})
@@ -2820,6 +3004,34 @@ export default function App() {
         lastInteractionAtRef.current = Date.now();
       });
   };
+
+  // Auto-clear chat history after conversation ends OR after no person detected on camera for configured duration
+  useEffect(() => {
+    if (!autoClearChatEnabled || adminView !== 'closed') return;
+    const timeoutMs = autoClearChatSeconds * 1000;
+
+    const timer = setInterval(() => {
+      if (!hasMessagesRef.current()) return;
+      if (isSpeakingRef.current || isGreetingRef.current || isChatBusyRef.current()) return;
+
+      const now = Date.now();
+      const shouldClearByInactivity =
+        lastInteractionAtRef.current > 0 && now - lastInteractionAtRef.current >= timeoutMs;
+      const shouldClearByCameraAbsence =
+        cameraGreetingEnabledRef.current &&
+        !visitorPresentRef.current &&
+        visitorAbsentSinceRef.current > 0 &&
+        now - visitorAbsentSinceRef.current >= timeoutMs;
+
+      if (shouldClearByInactivity || shouldClearByCameraAbsence) {
+        clearChatFnRef.current();
+        lastInteractionAtRef.current = 0;
+        visitorAbsentSinceRef.current = 0;
+      }
+    }, 1000);
+
+    return () => clearInterval(timer);
+  }, [autoClearChatEnabled, autoClearChatSeconds, adminView]);
 
   const fetchUnits = () => {
     setIsLoading(true);
@@ -2934,6 +3146,7 @@ export default function App() {
             <UserWebcam
               onVisitorArrived={handleVisitorArrived}
               isInteractingRef={isInteractingRef}
+              onPresenceChange={handlePresenceChange}
             />
           )}
         </div>
@@ -2963,7 +3176,17 @@ export default function App() {
 
           {/* Chat Frame */}
           <div className="flex-1 min-h-0">
-            <ChatInterface unit={currentUnit} isSpeaking={isSpeaking} setIsSpeaking={setIsSpeaking} onAdminClick={() => setAdminView('login')} greetFnRef={greetFnRef} recordActivityRef={recordActivityRef} />
+            <ChatInterface
+              unit={currentUnit}
+              isSpeaking={isSpeaking}
+              setIsSpeaking={setIsSpeaking}
+              onAdminClick={() => setAdminView('login')}
+              greetFnRef={greetFnRef}
+              recordActivityRef={recordActivityRef}
+              clearChatFnRef={clearChatFnRef}
+              isChatBusyRef={isChatBusyRef}
+              hasMessagesRef={hasMessagesRef}
+            />
           </div>
         </div>
       </div>
