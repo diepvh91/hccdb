@@ -280,6 +280,8 @@ function createMemoryFallbackDb(defaultAdminHash: string): DbLike {
         training_text: "Bạn là trợ lý ảo mẫu. Hãy trả lời thân thiện.",
         voice_name: "Kore",
         is_deployed: 1,
+        camera_greeting_enabled: 1,
+        greeting_message: "",
         created_at: nowStr(),
       },
     ] as Array<Record<string, any>>,
@@ -337,12 +339,14 @@ function createMemoryFallbackDb(defaultAdminHash: string): DbLike {
           training_text: String(args[7] || ""),
           voice_name: String(args[8] || "Kore"),
           is_deployed: Number(args[9] || 0),
+          camera_greeting_enabled: args[10] === undefined ? 1 : Number(args[10]) ? 1 : 0,
+          greeting_message: String(args[11] || ""),
           created_at: nowStr(),
         });
         return { rows: [], lastInsertRowid: id };
       }
       if (upper.startsWith("UPDATE UNITS")) {
-        const targetId = String(args[9]);
+        const targetId = String(args[11]);
         const unit = state.units.find((u) => String(u.id) === targetId);
         if (unit) {
           unit.name = String(args[0] || "");
@@ -354,6 +358,8 @@ function createMemoryFallbackDb(defaultAdminHash: string): DbLike {
           unit.training_text = String(args[6] || "");
           unit.voice_name = String(args[7] || "Kore");
           unit.is_deployed = Number(args[8] || 0);
+          unit.camera_greeting_enabled = args[9] === undefined ? 1 : Number(args[9]) ? 1 : 0;
+          unit.greeting_message = String(args[10] || "");
         }
         return { rows: [] };
       }
@@ -496,12 +502,20 @@ async function initDatabaseSchema(client: DbLike) {
       training_text TEXT,
       voice_name TEXT DEFAULT 'Kore',
       is_deployed INTEGER DEFAULT 0,
+      camera_greeting_enabled INTEGER DEFAULT 1,
+      greeting_message TEXT DEFAULT '',
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )
   `);
 
   try {
     await client.execute("ALTER TABLE units ADD COLUMN voice_name TEXT DEFAULT 'Kore'");
+  } catch {}
+  try {
+    await client.execute("ALTER TABLE units ADD COLUMN camera_greeting_enabled INTEGER DEFAULT 1");
+  } catch {}
+  try {
+    await client.execute("ALTER TABLE units ADD COLUMN greeting_message TEXT DEFAULT ''");
   } catch {}
 
   await client.execute(`
@@ -554,7 +568,7 @@ async function initDatabaseSchema(client: DbLike) {
   const result = await client.execute("SELECT COUNT(*) as count FROM units");
   if ((result.rows[0].count as number) === 0) {
     await client.execute({
-      sql: `INSERT INTO units (subdomain, name, title, description, image_url, video_url, pdf_url, training_text, is_deployed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      sql: `INSERT INTO units (subdomain, name, title, description, image_url, video_url, pdf_url, training_text, is_deployed, camera_greeting_enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       args: [
         "test",
         "Đơn vị Mẫu",
@@ -564,6 +578,7 @@ async function initDatabaseSchema(client: DbLike) {
         "https://assets.mixkit.co/videos/preview/mixkit-woman-smiling-at-the-camera-3132-large.mp4",
         "",
         "Bạn là trợ lý ảo mẫu. Hãy trả lời thân thiện.",
+        1,
         1,
       ],
     });
@@ -625,6 +640,17 @@ function normalizeVoiceName(voice: unknown): string {
     return voice;
   }
   return "Kore";
+}
+
+function normalizeCameraGreetingEnabled(val: unknown): number {
+  if (val === undefined || val === null) return 1;
+  if (typeof val === "boolean") return val ? 1 : 0;
+  return Number(val) ? 1 : 0;
+}
+
+function normalizeGreetingMessage(val: unknown): string {
+  if (typeof val !== "string") return "";
+  return val.trim().slice(0, 1000);
 }
 
 const TTS_MODELS = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"] as const;
@@ -795,22 +821,26 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     if (pathname === "/api/units" && method === "POST") {
-      const { subdomain, name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed } = req.body || {};
+      const { subdomain, name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed, camera_greeting_enabled, greeting_message } = req.body || {};
       const selectedVoice = normalizeVoiceName(voice_name);
+      const cameraGreetingEnabled = normalizeCameraGreetingEnabled(camera_greeting_enabled);
+      const greetingMessage = normalizeGreetingMessage(greeting_message);
       const result = await dbClient.execute({
-        sql: `INSERT INTO units (subdomain, name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        args: [subdomain || "", name || "", title || "", description || "", image_url || "", video_url || "", pdf_url || "", training_text || "", selectedVoice, is_deployed ? 1 : 0],
+        sql: `INSERT INTO units (subdomain, name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed, camera_greeting_enabled, greeting_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        args: [subdomain || "", name || "", title || "", description || "", image_url || "", video_url || "", pdf_url || "", training_text || "", selectedVoice, is_deployed ? 1 : 0, cameraGreetingEnabled, greetingMessage],
       });
       return res.status(201).json({ id: Number(result.lastInsertRowid) });
     }
 
     if (pathname.match(/^\/api\/units\/(\d+)$/) && method === "PUT") {
       const id = pathname.split("/")[3];
-      const { name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed } = req.body || {};
+      const { name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed, camera_greeting_enabled, greeting_message } = req.body || {};
       const selectedVoice = normalizeVoiceName(voice_name);
+      const cameraGreetingEnabled = normalizeCameraGreetingEnabled(camera_greeting_enabled);
+      const greetingMessage = normalizeGreetingMessage(greeting_message);
       await dbClient.execute({
-        sql: `UPDATE units SET name = ?, title = ?, description = ?, image_url = ?, video_url = ?, pdf_url = ?, training_text = ?, voice_name = ?, is_deployed = ? WHERE id = ?`,
-        args: [name || "", title || "", description || "", image_url || "", video_url || "", pdf_url || "", training_text || "", selectedVoice, is_deployed ? 1 : 0, id],
+        sql: `UPDATE units SET name = ?, title = ?, description = ?, image_url = ?, video_url = ?, pdf_url = ?, training_text = ?, voice_name = ?, is_deployed = ?, camera_greeting_enabled = ?, greeting_message = ? WHERE id = ?`,
+        args: [name || "", title || "", description || "", image_url || "", video_url || "", pdf_url || "", training_text || "", selectedVoice, is_deployed ? 1 : 0, cameraGreetingEnabled, greetingMessage, id],
       });
       return res.status(200).json({ success: true });
     }

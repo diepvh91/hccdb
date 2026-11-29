@@ -27,7 +27,9 @@ import {
   MapPin,
   Upload,
   Eye,
-  X
+  X,
+  Camera,
+  CameraOff
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { getChatResponse, getChatResponseStream, generateSpeech, generateSpeechDetailed, streamSpeechAudio, clearApiKeyCache } from './services/gemini';
@@ -45,8 +47,21 @@ interface Unit {
   training_text: string;
   voice_name?: string;
   is_deployed: number;
+  camera_greeting_enabled?: number;
+  greeting_message?: string;
   created_at: string;
 }
+
+const DEFAULT_GREETING_MESSAGE =
+  'Xin chào, bạn cần hỏi về thủ tục hành chính nào? Để bắt đầu, hãy bấm nút Nói màu xanh trên màn hình.';
+
+const isCameraGreetingEnabled = (unit?: Partial<Unit> | null) =>
+  unit?.camera_greeting_enabled === undefined || unit?.camera_greeting_enabled === null
+    ? true
+    : Boolean(Number(unit.camera_greeting_enabled));
+
+const getUnitGreetingMessage = (unit?: Partial<Unit> | null) =>
+  unit?.greeting_message?.trim() || DEFAULT_GREETING_MESSAGE;
 
 const GEMINI_VOICES = [
   { id: 'Kore', label: 'Kore', gender: 'Nữ', description: 'Rõ ràng, dứt khoát, chuyên nghiệp' },
@@ -72,6 +87,8 @@ const DEFAULT_UNIT: Unit = {
   training_text: 'Bạn là trợ lý ảo mẫu. Hãy trả lời thân thiện.',
   voice_name: 'Kore',
   is_deployed: 1,
+  camera_greeting_enabled: 1,
+  greeting_message: '',
   created_at: '',
 };
 
@@ -259,17 +276,18 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
     setPreviewingVoice(null);
   };
 
-  const handlePreviewVoice = async (voiceId: string) => {
-    if (previewingVoice === voiceId) {
+  const handlePreviewVoice = async (voiceId: string, customText?: string, previewKey?: string) => {
+    const key = previewKey || voiceId;
+    if (previewingVoice === key) {
       stopVoicePreview();
       return;
     }
     stopVoicePreview();
     setVoicePreviewError(null);
-    setPreviewingVoice(voiceId);
+    setPreviewingVoice(key);
     try {
       const result = await generateSpeechDetailed(
-        'Xin chào, tôi là trợ lý ảo AI hỗ trợ giải đáp thủ tục hành chính.',
+        customText || 'Xin chào, tôi là trợ lý ảo AI hỗ trợ giải đáp thủ tục hành chính.',
         voiceId
       );
       if (!result.audioData) {
@@ -710,6 +728,28 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
     }
   };
 
+  const handleToggleCameraGreeting = async (unit: Unit) => {
+    const nextValue = isCameraGreetingEnabled(unit) ? 0 : 1;
+    // Optimistically update UI
+    setUnits(prev => prev.map(u => (u.id === unit.id ? { ...u, camera_greeting_enabled: nextValue } : u)));
+    try {
+      const res = await fetch(`/api/units/${unit.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...unit,
+          camera_greeting_enabled: nextValue,
+        }),
+      });
+      if (!res.ok) {
+        fetchUnits();
+      }
+    } catch (error) {
+      console.error('Toggle camera greeting error:', error);
+      fetchUnits();
+    }
+  };
+
   const filteredUnits = units.filter(u => 
     u.name.toLowerCase().includes(search.toLowerCase()) || 
     u.subdomain.toLowerCase().includes(search.toLowerCase())
@@ -1031,7 +1071,7 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
                 />
               </div>
               <button 
-                onClick={() => { stopVoicePreview(); setVoicePreviewError(null); setUploadError(null); setUnitDocMsg(null); setEditingUnit({ voice_name: 'Kore' }); setIsModalOpen(true); }}
+                onClick={() => { stopVoicePreview(); setVoicePreviewError(null); setUploadError(null); setUnitDocMsg(null); setEditingUnit({ voice_name: 'Kore', camera_greeting_enabled: 1, greeting_message: '' }); setIsModalOpen(true); }}
                 className="px-4 py-2 bg-blue-600 text-white hover:bg-blue-700 rounded-lg flex items-center gap-2 transition-colors font-medium"
               >
                 <Plus size={18} /> Thêm đơn vị mới
@@ -1047,6 +1087,7 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
                   <th className="px-6 py-4 font-semibold">Tên đơn vị</th>
                   <th className="px-6 py-4 font-semibold">Tiêu đề</th>
                   <th className="px-6 py-4 font-semibold">Giọng nói</th>
+                  <th className="px-6 py-4 font-semibold text-center">Chào qua Camera</th>
                   <th className="px-6 py-4 font-semibold text-center">Ảnh</th>
                   <th className="px-6 py-4 font-semibold text-center">Video</th>
                   <th className="px-6 py-4 font-semibold">Ngày triển khai</th>
@@ -1056,6 +1097,7 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
               <tbody className="divide-y divide-slate-100">
                 {filteredUnits.map(unit => {
                   const voice = getVoiceMeta(unit.voice_name);
+                  const camEnabled = isCameraGreetingEnabled(unit);
                   return (
                   <tr key={unit.id} className="hover:bg-slate-50 transition-colors group">
                     <td className="px-6 py-4 text-blue-600 font-medium">{unit.subdomain}</td>
@@ -1072,6 +1114,21 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
                       </span>
                     </td>
                     <td className="px-6 py-4 text-center">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleCameraGreeting(unit)}
+                        title={camEnabled ? 'Đang bật tự động chào khi camera thấy chuyển động (nhấn để tắt)' : 'Đang tắt tự động chào qua camera (nhấn để bật)'}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors ${
+                          camEnabled
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                            : 'bg-slate-100 text-slate-500 border-slate-200 hover:bg-slate-200'
+                        }`}
+                      >
+                        {camEnabled ? <Camera size={13} /> : <CameraOff size={13} />}
+                        {camEnabled ? 'Bật' : 'Tắt'}
+                      </button>
+                    </td>
+                    <td className="px-6 py-4 text-center">
                       {(unit.image_url && unit.image_url.length > 0) ? <CheckCircle2 className="inline text-green-500" size={18} /> : '-'}
                     </td>
                     <td className="px-6 py-4 text-center">
@@ -1083,7 +1140,7 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
                     <td className="px-6 py-4">
                       <div className="flex gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
                         <button 
-                          onClick={() => { stopVoicePreview(); setVoicePreviewError(null); setUploadError(null); setUnitDocMsg(null); setEditingUnit({ ...unit, voice_name: unit.voice_name || 'Kore' }); setIsModalOpen(true); }}
+                          onClick={() => { stopVoicePreview(); setVoicePreviewError(null); setUploadError(null); setUnitDocMsg(null); setEditingUnit({ ...unit, voice_name: unit.voice_name || 'Kore', camera_greeting_enabled: isCameraGreetingEnabled(unit) ? 1 : 0, greeting_message: unit.greeting_message || '' }); setIsModalOpen(true); }}
                           className="p-2 text-slate-600 hover:bg-slate-200 rounded-lg transition-colors"
                         >
                           <Edit2 size={16} />
@@ -1162,19 +1219,110 @@ const AdminDashboard = ({ onBack }: { onBack: () => void }) => {
                   />
                 </div>
 
-                <div className="grid grid-cols-2 gap-4">
-                   <div className="space-y-2">
-                    <label className="text-sm font-semibold text-slate-700">Trạng thái</label>
-                    <div className="flex items-center gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                   <div className="space-y-2 p-3.5 rounded-xl border border-slate-200 bg-slate-50/50">
+                    <label className="text-sm font-semibold text-slate-700">Trạng thái triển khai</label>
+                    <label className="flex items-center gap-2.5 cursor-pointer pt-1">
                       <input 
                         type="checkbox"
                         checked={!!editingUnit?.is_deployed}
                         onChange={e => setEditingUnit({...editingUnit, is_deployed: e.target.checked ? 1 : 0})}
                         className="w-4 h-4 rounded text-blue-600"
                       />
-                      <span className="text-sm text-slate-600">Đã triển khai</span>
+                      <span className="text-sm text-slate-600">Đã triển khai (hiển thị chính)</span>
+                    </label>
+                  </div>
+
+                  <div className="space-y-2 p-3.5 rounded-xl border border-slate-200 bg-slate-50/50">
+                    <div className="flex items-center justify-between gap-3">
+                      <label className="text-sm font-semibold text-slate-700 flex items-center gap-1.5">
+                        {isCameraGreetingEnabled(editingUnit) ? (
+                          <Camera size={15} className="text-emerald-600" />
+                        ) : (
+                          <CameraOff size={15} className="text-slate-400" />
+                        )}
+                        Tự động chào qua Camera
+                      </label>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={isCameraGreetingEnabled(editingUnit)}
+                        onClick={() =>
+                          setEditingUnit(prev => ({
+                            ...prev,
+                            camera_greeting_enabled: isCameraGreetingEnabled(prev) ? 0 : 1,
+                          }))
+                        }
+                        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500/30 ${
+                          isCameraGreetingEnabled(editingUnit) ? 'bg-emerald-600' : 'bg-slate-300'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                            isCameraGreetingEnabled(editingUnit) ? 'translate-x-6' : 'translate-x-1'
+                          }`}
+                        />
+                      </button>
+                    </div>
+                    <p className="text-xs text-slate-500 leading-relaxed">
+                      {isCameraGreetingEnabled(editingUnit)
+                        ? 'Đang bật: Camera phát hiện chuyển động sẽ tự động nhắn và đọc lời chào.'
+                        : 'Đang tắt: Không bật camera cảm biến và không tự động nhắn lời chào.'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className={`space-y-2 p-4 rounded-xl border transition-colors ${
+                  isCameraGreetingEnabled(editingUnit)
+                    ? 'border-emerald-200/80 bg-emerald-50/30'
+                    : 'border-slate-200 bg-slate-50/50 opacity-75'
+                }`}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-sm font-semibold text-slate-700 flex items-center gap-1.5">
+                      <MessageSquare size={15} className="text-emerald-600" />
+                      Lời chào khi camera phát hiện chuyển động
+                    </label>
+                    <div className="flex items-center gap-2">
+                      {editingUnit?.greeting_message?.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => setEditingUnit(prev => ({ ...prev, greeting_message: '' }))}
+                          className="px-2.5 py-1 rounded-lg text-xs font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-100 transition-colors"
+                        >
+                          Dùng mặc định
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handlePreviewVoice(
+                            editingUnit?.voice_name || 'Kore',
+                            getUnitGreetingMessage(editingUnit),
+                            '__greeting__'
+                          )
+                        }
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors ${
+                          previewingVoice === '__greeting__'
+                            ? 'bg-red-100 text-red-600 hover:bg-red-200'
+                            : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {previewingVoice === '__greeting__' ? <VolumeX size={13} /> : <Volume2 size={13} />}
+                        {previewingVoice === '__greeting__' ? 'Dừng nghe thử' : 'Nghe thử lời chào'}
+                      </button>
                     </div>
                   </div>
+                  <textarea
+                    rows={2}
+                    maxLength={1000}
+                    className="w-full px-3.5 py-2 bg-white border border-slate-200 rounded-lg focus:ring-2 focus:ring-blue-500/20 outline-none text-sm text-slate-800"
+                    value={editingUnit?.greeting_message || ''}
+                    onChange={e => setEditingUnit(prev => ({ ...prev, greeting_message: e.target.value }))}
+                    placeholder={DEFAULT_GREETING_MESSAGE}
+                  />
+                  <p className="text-xs text-slate-500">
+                    Để trống để sử dụng lời chào mặc định. {!isCameraGreetingEnabled(editingUnit) && 'Hiện chế độ chào qua camera đang tắt — lời chào này sẽ áp dụng khi bạn bật lại.'}
+                  </p>
                 </div>
 
                 <div className="space-y-2">
@@ -1568,7 +1716,7 @@ const ChatInterface = ({ unit, isSpeaking, setIsSpeaking, onAdminClick, greetFnR
   const pcmSourcesRef = useRef<AudioBufferSourceNode[]>([]);
 
   const playGreeting = async () => {
-    const greeting = "Xin chào, bạn cần hỏi về thủ tục hành chính nào? Để bắt đầu, hãy bấm nút Nói màu xanh trên màn hình.";
+    const greeting = getUnitGreetingMessage(unit);
     try {
       setMessages(prev => [...prev, { role: 'ai', text: greeting }]);
       setIsSpeaking(true);
@@ -2324,65 +2472,231 @@ const ChatInterface = ({ unit, isSpeaking, setIsSpeaking, onAdminClick, greetFnR
   );
 };
 
-// --- Motion Detection Hook ---
-const useMotionDetection = (videoRef: React.RefObject<HTMLVideoElement | null>, onMotion: () => void) => {
+// --- Visitor Presence Detection Hook (1 greeting per visitor, ignores leaning/tilting) ---
+const useVisitorPresenceDetection = (
+  videoRef: React.RefObject<HTMLVideoElement | null>,
+  onVisitorArrived: () => void,
+  isInteractingRef: React.RefObject<() => boolean>
+) => {
+  const onVisitorArrivedRef = useRef(onVisitorArrived);
+  onVisitorArrivedRef.current = onVisitorArrived;
+
   useEffect(() => {
-    let animationId: number;
-    let lastCheck = Date.now();
+    let animationId = 0;
+    let lastCheck = 0;
 
-    const detectMotion = () => {
+    const WIDTH = 80;
+    const HEIGHT = 60;
+    const PIXELS = WIDTH * HEIGHT;
+    const CHECK_INTERVAL_MS = 350;
+    const WARMUP_FRAMES = 4;
+    const ABSENCE_CONFIRM_MS = 8000; // Must leave frame continuously for 8s before next visitor can be greeted
+    const HARD_IDLE_RESET_MS = 3 * 60 * 1000; // Safety reset after 3 mins of complete stillness & zero interaction
+    const MIN_GREETING_COOLDOWN_MS = 15000;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = WIDTH;
+    canvas.height = HEIGHT;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+    const currGray = new Float32Array(PIXELS);
+    const prevGray = new Float32Array(PIXELS);
+    const bgGray = new Float32Array(PIXELS);
+
+    let frameCount = 0;
+    let bgMean = 0;
+    let prevMean = 0;
+
+    // Presence state machine:
+    // IDLE -> waiting for a new visitor to enter frame
+    // OCCUPIED -> current visitor has already been greeted; leaning/tilting/pausing NEVER triggers another greeting
+    let presenceState: 'IDLE' | 'OCCUPIED' = 'IDLE';
+    let arrivedWithForeground = false;
+    let arrivalStreak = 0;
+    let lastActivitySeenAt = 0;
+    let lastGreetingAt = 0;
+    let emptySince = 0;
+    let departedStillSince = 0;
+
+    const detect = () => {
       const video = videoRef.current;
-      if (!video || !video.videoWidth) {
-        animationId = requestAnimationFrame(detectMotion);
+      const now = Date.now();
+
+      if (!video || !video.videoWidth || !ctx) {
+        animationId = requestAnimationFrame(detect);
         return;
       }
 
-      // Check every 500ms to avoid performance hit
-      if (Date.now() - lastCheck < 500) {
-        animationId = requestAnimationFrame(detectMotion);
+      if (now - lastCheck < CHECK_INTERVAL_MS) {
+        animationId = requestAnimationFrame(detect);
         return;
       }
-      lastCheck = Date.now();
+      lastCheck = now;
 
       try {
-        const canvas = document.createElement('canvas');
-        canvas.width = 80;
-        canvas.height = 60;
-        const ctx = canvas.getContext('2d')!;
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(video, 0, 0, WIDTH, HEIGHT);
+        const data = ctx.getImageData(0, 0, WIDTH, HEIGHT).data;
 
-        // Calculate brightness: iterate pixels, count bright ones
-        let bright = 0;
-        for (let i = 0; i < frame.data.length; i += 12) {
-          const r = frame.data[i];
-          const g = frame.data[i + 1];
-          const b = frame.data[i + 2];
-          const brightness = (r + g + b) / 3;
-          if (brightness > 40) bright++;
+        let sum = 0;
+        for (let p = 0, i = 0; p < PIXELS; p++, i += 4) {
+          const luma = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
+          currGray[p] = luma;
+          sum += luma;
+        }
+        const currMean = sum / PIXELS;
+
+        // Warmup frames: let camera auto-exposure settle and build initial background snapshot
+        if (frameCount < WARMUP_FRAMES) {
+          if (frameCount === 0) {
+            bgGray.set(currGray);
+            bgMean = currMean;
+          } else {
+            const alpha = 1 / (frameCount + 1);
+            for (let p = 0; p < PIXELS; p++) {
+              bgGray[p] = bgGray[p] * (1 - alpha) + currGray[p] * alpha;
+            }
+            bgMean = bgMean * (1 - alpha) + currMean * alpha;
+          }
+          prevGray.set(currGray);
+          prevMean = currMean;
+          frameCount++;
+          animationId = requestAnimationFrame(detect);
+          return;
         }
 
-        // If > 15% pixels are bright → someone is present
-        if (bright / (canvas.width * canvas.height) > 0.15) {
-          onMotion();
+        // Mean-normalized frame-to-frame motion and background foreground difference
+        // (immune to global lighting / auto-exposure brightness shifts)
+        const motionMeanShift = currMean - prevMean;
+        const bgMeanShift = currMean - bgMean;
+        let motionPixels = 0;
+        let fgPixels = 0;
+
+        for (let p = 0; p < PIXELS; p++) {
+          if (Math.abs(currGray[p] - prevGray[p] - motionMeanShift) > 22) {
+            motionPixels++;
+          }
+          if (Math.abs(currGray[p] - bgGray[p] - bgMeanShift) > 26) {
+            fgPixels++;
+          }
+        }
+
+        const motionRatio = motionPixels / PIXELS;
+        const fgRatio = fgPixels / PIXELS;
+
+        prevGray.set(currGray);
+        prevMean = currMean;
+
+        const userInteracting = Boolean(isInteractingRef.current?.());
+
+        if (presenceState === 'IDLE') {
+          // If the user is already interacting (typing/speaking), mark occupied without re-greeting
+          if (userInteracting) {
+            presenceState = 'OCCUPIED';
+            arrivedWithForeground = fgRatio > 0.14;
+            lastActivitySeenAt = now;
+            arrivalStreak = 0;
+            emptySince = 0;
+            departedStillSince = 0;
+          } else if (motionRatio < 0.025 && fgRatio < 0.12) {
+            // Calm empty scene: slowly adapt background to lighting changes
+            for (let p = 0; p < PIXELS; p++) {
+              bgGray[p] = bgGray[p] * 0.95 + currGray[p] * 0.05;
+            }
+            bgMean = bgMean * 0.95 + currMean * 0.05;
+            arrivalStreak = 0;
+          } else if (
+            now - lastGreetingAt >= MIN_GREETING_COOLDOWN_MS &&
+            (motionRatio > 0.05 || (fgRatio > 0.15 && motionRatio > 0.02))
+          ) {
+            arrivalStreak++;
+            if (arrivalStreak >= 2) {
+              presenceState = 'OCCUPIED';
+              arrivedWithForeground = fgRatio > 0.14;
+              lastActivitySeenAt = now;
+              lastGreetingAt = now;
+              arrivalStreak = 0;
+              emptySince = 0;
+              departedStillSince = 0;
+              onVisitorArrivedRef.current();
+            }
+          } else {
+            arrivalStreak = 0;
+          }
+        } else {
+          // OCCUPIED: Visitor has already been greeted — NEVER greet again until they truly leave
+          if (userInteracting || motionRatio > 0.018) {
+            // Visitor is chatting, listening, or simply tilting/leaning/shifting -> still the same visitor
+            lastActivitySeenAt = now;
+            emptySince = 0;
+            departedStillSince = 0;
+          } else if (arrivedWithForeground) {
+            // Kiosk started empty -> visitor walked in.
+            // Only consider them gone if the scene matches the empty background continuously for 8s.
+            if (fgRatio < 0.07) {
+              if (emptySince === 0) emptySince = now;
+              if (now - emptySince >= ABSENCE_CONFIRM_MS) {
+                presenceState = 'IDLE';
+                emptySince = 0;
+                departedStillSince = 0;
+                bgGray.set(currGray);
+                bgMean = currMean;
+              }
+            } else {
+              // Person is still sitting/standing right in front of the camera (even if motionless)
+              emptySince = 0;
+            }
+          } else {
+            // Visitor was already seated when the page loaded.
+            // When they stand up and leave, the empty chair/background differs strongly from startup snapshot and stays still.
+            if (fgRatio > 0.14) {
+              if (departedStillSince === 0) departedStillSince = now;
+              if (now - departedStillSince >= ABSENCE_CONFIRM_MS) {
+                presenceState = 'IDLE';
+                departedStillSince = 0;
+                emptySince = 0;
+                bgGray.set(currGray);
+                bgMean = currMean;
+              }
+            } else {
+              departedStillSince = 0;
+            }
+          }
+
+          // Safety fallback: after 3 minutes of zero motion AND zero chat/voice activity, reset cleanly
+          if (
+            presenceState === 'OCCUPIED' &&
+            !userInteracting &&
+            now - lastActivitySeenAt >= HARD_IDLE_RESET_MS &&
+            (!arrivedWithForeground || fgRatio < 0.07)
+          ) {
+            presenceState = 'IDLE';
+            emptySince = 0;
+            departedStillSince = 0;
+            bgGray.set(currGray);
+            bgMean = currMean;
+          }
         }
       } catch {
-        // Ignore canvas errors
+        // Ignore transient canvas errors
       }
 
-      animationId = requestAnimationFrame(detectMotion);
+      animationId = requestAnimationFrame(detect);
     };
 
-    animationId = requestAnimationFrame(detectMotion);
+    animationId = requestAnimationFrame(detect);
     return () => cancelAnimationFrame(animationId);
-  }, [videoRef, onMotion]);
+  }, [videoRef, isInteractingRef]);
 };
 
 // --- User Webcam Component ---
-const UserWebcam = ({ onMotionDetected }: { onMotionDetected: () => void }) => {
+const UserWebcam = ({
+  onVisitorArrived,
+  isInteractingRef,
+}: {
+  onVisitorArrived: () => void;
+  isInteractingRef: React.RefObject<() => boolean>;
+}) => {
   const videoRef = useRef<HTMLVideoElement>(null);
-  const onMotionRef = useRef(onMotionDetected);
-  onMotionRef.current = onMotionDetected;
 
   useEffect(() => {
     let cancelled = false;
@@ -2437,7 +2751,7 @@ const UserWebcam = ({ onMotionDetected }: { onMotionDetected: () => void }) => {
     };
   }, []);
 
-  useMotionDetection(videoRef, onMotionRef.current);
+  useVisitorPresenceDetection(videoRef, onVisitorArrived, isInteractingRef);
 
   return (
     <div className="absolute top-4 right-4 w-20 h-20 md:w-28 md:h-28 rounded-full overflow-hidden shadow-2xl border-4 border-white/50 z-10">
@@ -2461,48 +2775,50 @@ export default function App() {
   const [isLoading, setIsLoading] = useState(true);
   const [isSpeaking, setIsSpeaking] = useState(false);
 
-  // Session management
-  const [sessionActive, setSessionActive] = useState(false);
-  const [greetingDone, setGreetingDone] = useState(false);
-  const lastActivityRef = useRef<number>(Date.now());
-  const greetFnRef = useRef<() => Promise<void>>(() => {});
+  // Synchronous interaction & greeting guards (prevents duplicate greetings per visitor)
+  const isSpeakingRef = useRef(false);
+  const isGreetingRef = useRef(false);
+  const lastInteractionAtRef = useRef<number>(0);
+  const greetFnRef = useRef<() => Promise<void>>(async () => {});
   const recordActivityRef = useRef<() => void>(() => {});
 
-  // Set recordActivity on ref so ChatInterface can call it
+  useEffect(() => {
+    isSpeakingRef.current = isSpeaking;
+    if (isSpeaking) {
+      lastInteractionAtRef.current = Date.now();
+    }
+  }, [isSpeaking]);
+
+  const recordActivity = () => {
+    lastInteractionAtRef.current = Date.now();
+  };
+
   useEffect(() => {
     recordActivityRef.current = recordActivity;
   });
 
-  const resetSession = () => {
-    setSessionActive(false);
-    setGreetingDone(false);
-    lastActivityRef.current = Date.now();
-  };
+  const isInteractingRef = useRef<() => boolean>(() => false);
+  isInteractingRef.current = () =>
+    isSpeakingRef.current ||
+    isGreetingRef.current ||
+    (lastInteractionAtRef.current > 0 && Date.now() - lastInteractionAtRef.current < 20000);
 
-  const recordActivity = () => {
-    lastActivityRef.current = Date.now();
-    if (!sessionActive) {
-      setSessionActive(true);
-    }
-  };
+  const cameraGreetingEnabled = isCameraGreetingEnabled(currentUnit);
+  const cameraGreetingEnabledRef = useRef(cameraGreetingEnabled);
+  cameraGreetingEnabledRef.current = cameraGreetingEnabled;
 
-  // Inactivity timer: check every 10s
-  useEffect(() => {
-    const timer = setInterval(() => {
-      if (sessionActive && Date.now() - lastActivityRef.current > 2 * 60 * 1000) {
-        resetSession();
-      }
-    }, 10000);
-    return () => clearInterval(timer);
-  }, [sessionActive]);
-
-  // Motion detection callback
-  const handleMotionDetected = () => {
-    if (!sessionActive && !greetingDone) {
-      setSessionActive(true);
-      setGreetingDone(true);
-      greetFnRef.current();
-    }
+  // Triggered strictly ONCE per visitor arrival; will not repeat while the same person stays/tilts/leans
+  const handleVisitorArrived = () => {
+    if (!cameraGreetingEnabledRef.current) return;
+    if (isGreetingRef.current || isSpeakingRef.current) return;
+    isGreetingRef.current = true;
+    lastInteractionAtRef.current = Date.now();
+    Promise.resolve(greetFnRef.current())
+      .catch(() => {})
+      .finally(() => {
+        isGreetingRef.current = false;
+        lastInteractionAtRef.current = Date.now();
+      });
   };
 
   const fetchUnits = () => {
@@ -2614,7 +2930,12 @@ export default function App() {
             </div>
           </div>
 
-          <UserWebcam onMotionDetected={handleMotionDetected} />
+          {cameraGreetingEnabled && (
+            <UserWebcam
+              onVisitorArrived={handleVisitorArrived}
+              isInteractingRef={isInteractingRef}
+            />
+          )}
         </div>
 
         {/* Right Column: Unit Info + Chat */}

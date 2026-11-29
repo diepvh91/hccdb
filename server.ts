@@ -139,6 +139,17 @@ function normalizeVoiceName(voice: unknown): string {
   return "Kore";
 }
 
+function normalizeCameraGreetingEnabled(val: unknown): number {
+  if (val === undefined || val === null) return 1;
+  if (typeof val === "boolean") return val ? 1 : 0;
+  return Number(val) ? 1 : 0;
+}
+
+function normalizeGreetingMessage(val: unknown): string {
+  if (typeof val !== "string") return "";
+  return val.trim().slice(0, 1000);
+}
+
 const TTS_MODELS = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"] as const;
 const ttsMemoryCache = new Map<string, string>();
 const ttsModelCooldownUntil = new Map<string, number>();
@@ -193,6 +204,8 @@ async function initDatabase() {
       training_text TEXT,
       voice_name TEXT DEFAULT 'Kore',
       is_deployed INTEGER DEFAULT 0,
+      camera_greeting_enabled INTEGER DEFAULT 1,
+      greeting_message TEXT DEFAULT '',
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )
   `);
@@ -200,6 +213,16 @@ async function initDatabase() {
   // Safe migration for existing databases
   try {
     await db.execute("ALTER TABLE units ADD COLUMN voice_name TEXT DEFAULT 'Kore'");
+  } catch {
+    // Column already exists
+  }
+  try {
+    await db.execute("ALTER TABLE units ADD COLUMN camera_greeting_enabled INTEGER DEFAULT 1");
+  } catch {
+    // Column already exists
+  }
+  try {
+    await db.execute("ALTER TABLE units ADD COLUMN greeting_message TEXT DEFAULT ''");
   } catch {
     // Column already exists
   }
@@ -259,7 +282,7 @@ async function initDatabase() {
 
   if (count === 0) {
     await db.execute({
-      sql: `INSERT INTO units (subdomain, name, title, description, image_url, video_url, pdf_url, training_text, is_deployed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      sql: `INSERT INTO units (subdomain, name, title, description, image_url, video_url, pdf_url, training_text, is_deployed, camera_greeting_enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       args: [
         "test",
         "Đơn vị Mẫu",
@@ -269,6 +292,7 @@ async function initDatabase() {
         "https://assets.mixkit.co/videos/preview/mixkit-woman-smiling-at-the-camera-3132-large.mp4",
         "",
         "Bạn là trợ lý ảo mẫu. Hãy trả lời thân thiện.",
+        1,
         1,
       ],
     });
@@ -350,17 +374,20 @@ async function startServer() {
   });
 
   app.post("/api/units", async (req, res) => {
-    const { subdomain, name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed } = req.body;
+    const { subdomain, name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed, camera_greeting_enabled, greeting_message } = req.body;
     const selectedVoice = normalizeVoiceName(voice_name);
+    const cameraGreetingEnabled = normalizeCameraGreetingEnabled(camera_greeting_enabled);
+    const greetingMessage = normalizeGreetingMessage(greeting_message);
     console.log("--- CREATE UNIT REQUEST ---");
     console.log(`Subdomain: ${subdomain}`);
     console.log(`Name: ${name}`);
     console.log(`Voice: ${selectedVoice}`);
+    console.log(`Camera Greeting: ${cameraGreetingEnabled}`);
     console.log(`Training Text Length: ${(training_text || "").length}`);
 
     try {
       const result = await db.execute({
-        sql: `INSERT INTO units (subdomain, name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        sql: `INSERT INTO units (subdomain, name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed, camera_greeting_enabled, greeting_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         args: [
           subdomain || "",
           name || "",
@@ -372,6 +399,8 @@ async function startServer() {
           training_text || "",
           selectedVoice,
           is_deployed ? 1 : 0,
+          cameraGreetingEnabled,
+          greetingMessage,
         ],
       });
       console.log(`Unit created successfully with ID: ${result.lastInsertRowid}`);
@@ -386,18 +415,21 @@ async function startServer() {
   });
 
   app.put("/api/units/:id", async (req, res) => {
-    const { name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed } = req.body;
+    const { name, title, description, image_url, video_url, pdf_url, training_text, voice_name, is_deployed, camera_greeting_enabled, greeting_message } = req.body;
     const selectedVoice = normalizeVoiceName(voice_name);
+    const cameraGreetingEnabled = normalizeCameraGreetingEnabled(camera_greeting_enabled);
+    const greetingMessage = normalizeGreetingMessage(greeting_message);
     console.log("--- UPDATE UNIT REQUEST ---");
     console.log(`ID: ${req.params.id}`);
     console.log(`Name: ${name}`);
     console.log(`Voice: ${selectedVoice}`);
+    console.log(`Camera Greeting: ${cameraGreetingEnabled}`);
     console.log(`Training Text Length: ${training_text?.length || 0}`);
 
     try {
       await db.execute({
-        sql: `UPDATE units SET name = ?, title = ?, description = ?, image_url = ?, video_url = ?, pdf_url = ?, training_text = ?, voice_name = ?, is_deployed = ? WHERE id = ?`,
-        args: [name || "", title || "", description || "", image_url || "", video_url || "", pdf_url || "", training_text || "", selectedVoice, is_deployed ? 1 : 0, req.params.id],
+        sql: `UPDATE units SET name = ?, title = ?, description = ?, image_url = ?, video_url = ?, pdf_url = ?, training_text = ?, voice_name = ?, is_deployed = ?, camera_greeting_enabled = ?, greeting_message = ? WHERE id = ?`,
+        args: [name || "", title || "", description || "", image_url || "", video_url || "", pdf_url || "", training_text || "", selectedVoice, is_deployed ? 1 : 0, cameraGreetingEnabled, greetingMessage, req.params.id],
       });
       res.json({ success: true });
     } catch (e) {
